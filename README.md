@@ -5,13 +5,13 @@ A lightweight job discovery and matching MVP using **Cloudflare Workers + D1 + s
 ## What works
 
 - Stores candidate preferences, jobs, matches and discovery history in Cloudflare D1.
-- Fetches public job listings from Arbeitnow and Remotive by default; supports permitted RSS, Atom and JSON feeds.
+- Fetches public job listings from Arbeitnow and Jobicy by default; supports permitted RSS, Atom and JSON feeds.
 - Normalizes and deduplicates listings, extracts technical skills and calculates transparent match scores.
 - Shows connected hosting, database, dashboard assets and job-source endpoints in the dashboard.
 - Supports keyword search, match-score filtering, manual discovery, daily scheduled discovery and persistent light/dark themes.
 - Keeps original job links and source attribution visible.
 
-**Source coverage:** Arbeitnow is focused mainly on Europe and remote roles. Remotive provides remote-only listings and its public API has a 24-hour delay. Results depend on what those providers currently publish and may not include India-specific onsite vacancies. Remotive's API terms require attribution and linking to the original Remotive listing; the dashboard retains the source and original URL. Its public API should not be polled more than a few times per day. The app does not log in to job portals, bypass restrictions, or scrape pages that prohibit automated access.
+**Source coverage:** Arbeitnow is focused mainly on Europe and remote roles. Jobicy provides remote roles with geographic eligibility filters and a seven-day publication window; its public API delays new listings by three hours. Results depend on what those providers currently publish and may not include India-specific onsite vacancies. The dashboard retains source attribution and original Jobicy listing URLs. Public synchronization is limited to once per day by the app's scheduled run. The app does not log in to job portals, bypass restrictions, or scrape pages that prohibit automated access.
 
 ## Stack
 
