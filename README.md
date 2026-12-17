@@ -9,7 +9,7 @@ A lightweight job discovery and matching MVP using **Cloudflare Workers + D1 + s
 - Normalizes and deduplicates listings, extracts technical skills and calculates transparent match scores.
 - Shows connected hosting, database, dashboard assets and job-source endpoints in the dashboard.
 - Supports selectable job-feed portals, keyword search, match-score filtering, manual discovery, daily scheduled discovery and persistent light/dark themes.
-- Opens Naukri's official job search using saved titles, skills, location and experience. Naukri listings are not imported automatically because Naukri does not publish a general public job-search API; do not scrape or bypass its access controls.
+- Imports public Naukri job listings through the Apify Actor API, then stores and ranks them in Cloudflare D1 alongside other selected sources. Naukri does not publish a general public job-search API; this integration uses a third-party data provider for public listings only.
 - Keeps original job links and source attribution visible.
 
 **Source coverage:** Arbeitnow is focused mainly on Europe and remote roles. Jobicy provides remote roles with geographic eligibility filters and a seven-day publication window; its public API delays new listings by three hours. Results depend on what those providers currently publish and may not include India-specific onsite vacancies. The dashboard retains source attribution and original Jobicy listing URLs. Public synchronization is limited to once per day by the app's scheduled run. The app does not log in to job portals, bypass restrictions, or scrape pages that prohibit automated access.
@@ -29,6 +29,9 @@ Required GitHub Actions secrets:
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`
 - `APP_API_KEY`
+- `APIFY_API_TOKEN` (optional until Naukri is enabled)
+
+Add `APIFY_API_TOKEN` as a GitHub Actions secret to enable Naukri imports. The deployment workflow copies it into the Worker as a secret; it is never exposed to the browser. The Naukri provider is the Apify Actor `data-for-agents/naukri-jobs-scraper`, configured for saved job titles/skills, locations, experience, newest-first results and a 40-job cap per run. The Actor currently lists $0.35 per 1,000 jobs; Apify platform usage or plan charges may also apply. Review the Actor's terms, output and current pricing before use.
 
 The Worker is configured with two default public job sources in `wrangler.toml`. They can be overridden using the comma-separated `DISCOVERY_FEEDS` variable. Only use HTTPS feeds/APIs that permit automated access.
 
@@ -54,7 +57,7 @@ Write endpoints require `APP_API_KEY`, entered in the dashboard when saving pref
 - `GET /api/status` — connected services and source endpoints
 - `GET /api/preferences`
 - `PUT /api/preferences` — requires `x-api-key`
-- `POST /api/discover` — requires `x-api-key`; accepts `{"selectedSources":["arbeitnow","jobicy"]}` to fetch only selected supported feeds
+- `POST /api/discover` — requires `x-api-key`; accepts `{"selectedSources":["naukri"]}` or any combination of `naukri`, `arbeitnow`, and `jobicy`
 - `GET /api/jobs?minScore=0`
 - `GET /api/runs`
 
