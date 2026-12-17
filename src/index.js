@@ -67,22 +67,59 @@ function extractSkills(text) {
 }
 function normalizeJob(item) {
   let url;
-  try { url = new URL(item.url); } catch { return null; }
+  try { url = new URL(item.url || item.job_url || item.apply_url); } catch { return null; }
   if (!["https:", "http:"].includes(url.protocol)) return null;
   const description = (item.description || "").slice(0, 12000);
-  const published = item.published_at && !Number.isNaN(Date.parse(item.published_at)) ? new Date(item.published_at).toISOString() : null;
+  const dateValue = item.published_at || item.posted_at || item.posted_date || null;
+  const published = dateValue && !Number.isNaN(Date.parse(dateValue)) ? new Date(dateValue).toISOString() : null;
   return {
     title: (item.title || "Untitled job").slice(0, 300), company: item.company || null, location: item.location || null,
     work_mode: item.work_mode || (/remote|wfh/i.test((item.location || "") + " " + description) ? "remote" : null),
     description, source_name: item.source || url.hostname, source_url: url.toString(), published_at: published,
-    skills: extractSkills((item.title || "") + " " + description)
+    skills: [...new Set([...(Array.isArray(item.skills) ? item.skills : []), ...extractSkills((item.title || "") + " " + description)])]
   };
+}
+async function fetchNaukriJobs(env, preferences) {
+  if (!env.APIFY_API_TOKEN) throw new Error("Naukri integration is not configured. Add APIFY_API_TOKEN as a GitHub Actions secret and redeploy.");
+  const keywords = [...new Set([...(preferences.job_titles || []), ...(preferences.skills || [])].map(x => String(x).trim()).filter(Boolean))].slice(0, 8);
+  if (!keywords.length) throw new Error("Add at least one job title or keyword in Search preferences.");
+  const payload = {
+    keywords,
+    locations: (preferences.locations || []).slice(0, 5),
+    experienceYears: Math.max(0, Math.min(30, Math.round(Number(preferences.experience_years || 0)))),
+    postedWithin: "7d",
+    jobType: "fulltime",
+    workMode: "any",
+    sortBy: "date",
+    maxJobs: 40,
+    onlyNewJobs: false,
+    includeDescriptions: true
+  };
+  const response = await fetch("https://api.apify.com/v2/acts/data-for-agents~naukri-jobs-scraper/run-sync-get-dataset-items?clean=true&format=json", {
+    method: "POST",
+    headers: { "authorization": "Bearer " + env.APIFY_API_TOKEN, "content-type": "application/json", "accept": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(110000)
+  });
+  if (!response.ok) {
+    const detail = (await response.text()).slice(0, 500);
+    throw new Error("Apify Naukri provider returned HTTP " + response.status + (detail ? ": " + detail : ""));
+  }
+  const data = await response.json();
+  if (!Array.isArray(data)) throw new Error("Apify Naukri provider returned an unexpected response.");
+  const errors = data.filter(item => item.status === "error").map(item => item.error || item.error_code || "Search returned an error");
+  return { jobs: data.filter(item => item.status !== "error" && (item.title || item.job_title) && (item.job_url || item.url || item.apply_url))
+    .map(item => ({ ...item, title: item.title || item.job_title, url: item.job_url || item.url || item.apply_url,
+      source: "Naukri", location: item.location || (item.locations || []).join(", "),
+      work_mode: item.work_mode || (item.is_remote ? "remote" : null), published_at: item.posted_at || item.posted_date || null })),
+    errors };
 }
 async function discover(env, selectedSources) {
   const db = requireDb(env), started = new Date().toISOString();
   const catalog = getFeedSources(env);
   const selected = Array.isArray(selectedSources) ? selectedSources : catalog.map(source => source.id);
   const feeds = catalog.filter(source => selected.includes(source.id));
+  const preferences = await getPreferences(db);
   const raw = [], errors = [];
   const results = await Promise.all(feeds.map(async source => {
     try {
@@ -95,10 +132,16 @@ async function discover(env, selectedSources) {
     if (result.error) errors.push({ feed: result.feed, error: result.error });
     else raw.push(...result.jobs);
   }
+  if (selected.includes("naukri")) {
+    try {
+      const result = await fetchNaukriJobs(env, preferences);
+      raw.push(...result.jobs);
+      if (result.errors.length) errors.push({ feed: "Naukri", error: result.errors.join("; ") });
+    } catch (error) { errors.push({ feed: "Naukri", error: error.message }); }
+  }
 
   // Bound the work per invocation so public feeds cannot exhaust the Worker request budget.
   const unique = [...new Map(raw.map(normalizeJob).filter(Boolean).map(job => [job.source_url, job])).values()].slice(0, 80);
-  const preferences = await getPreferences(db);
   const CHUNK_SIZE = 35;
   let savedCount = 0;
 
@@ -140,7 +183,7 @@ async function discover(env, selectedSources) {
   const finished = new Date().toISOString();
   await db.prepare(`INSERT INTO discovery_runs (started_at, finished_at, source_count, fetched_count, saved_count, error_summary)
     VALUES (?, ?, ?, ?, ?, ?)`).bind(started, finished, feeds.length, raw.length, savedCount, JSON.stringify(errors)).run();
-  return { started_at: started, finished_at: finished, source_count: feeds.length,
+  return { started_at: started, finished_at: finished, source_count: feeds.length + (selected.includes("naukri") ? 1 : 0),
     fetched_count: raw.length, processed_count: unique.length, saved_count: savedCount, matches: savedCount, errors };
 }
 async function listJobs(db, minScore) {
@@ -164,7 +207,7 @@ export default {
             database: { provider: "Cloudflare D1", binding: "DB", connected: Boolean(env.DB) },
             dashboard: { provider: "Cloudflare Worker Static Assets", binding: "ASSETS", connected: Boolean(env.ASSETS) },
             job_sources: getFeedSources(env), source_count: getFeedSources(env).length, source_mode: (env.DISCOVERY_FEEDS || "").trim() ? "Configured feeds" : "Built-in public feeds",
-            portal_options: [{ id: "naukri", name: "Naukri", mode: "official-search", fetch_supported: false, url: "https://www.naukri.com/" }] });
+            portal_options: [{ id: "naukri", name: "Naukri", mode: "Apify API", fetch_supported: true, configured: Boolean(env.APIFY_API_TOKEN) }] });
         }
         if (url.pathname === "/api/preferences" && request.method === "GET") return json(await getPreferences(db));
         if (url.pathname === "/api/preferences" && request.method === "PUT") {
@@ -181,8 +224,9 @@ export default {
           const body = await request.json().catch(() => ({}));
           const catalog = getFeedSources(env);
           const selected = Array.isArray(body.selectedSources) ? body.selectedSources : catalog.map(source => source.id);
-          const valid = selected.filter(id => catalog.some(source => source.id === id));
-          if (!valid.length) return json({ error: "Select at least one supported feed portal. Naukri is currently available as an official search link, not an importable public feed." }, 400);
+          const valid = selected.filter(id => catalog.some(source => source.id === id) || id === "naukri");
+          if (!valid.length) return json({ error: "Select at least one supported job portal." }, 400);
+          if (valid.includes("naukri") && !env.APIFY_API_TOKEN) return json({ error: "Naukri integration is not configured. Add APIFY_API_TOKEN as a GitHub Actions secret and redeploy." }, 503);
           return json(await discover(env, valid));
         }
         if (url.pathname === "/api/jobs" && request.method === "GET") return json(await listJobs(db, Number(url.searchParams.get("minScore") || 0)));
