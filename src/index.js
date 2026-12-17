@@ -87,28 +87,53 @@ async function discover(env) {
     if (result.error) errors.push({ feed: result.feed, error: result.error });
     else raw.push(...result.jobs);
   }
-  const unique = [...new Map(raw.map(normalizeJob).filter(Boolean).map(job => [job.source_url, job])).values()];
-  let savedCount = 0;
+
+  // Bound the work per invocation so public feeds cannot exhaust the Worker request budget.
+  const unique = [...new Map(raw.map(normalizeJob).filter(Boolean).map(job => [job.source_url, job])).values()].slice(0, 80);
   const preferences = await getPreferences(db);
-  for (const job of unique) {
-    await db.prepare(`INSERT INTO jobs (title, company, location, work_mode, description, source_name, source_url, published_at, skills, created_at)
+  const CHUNK_SIZE = 35;
+  let savedCount = 0;
+
+  // Batch D1 writes and ID lookups instead of issuing three D1 calls per listing.
+  for (let offset = 0; offset < unique.length; offset += CHUNK_SIZE) {
+    const chunk = unique.slice(offset, offset + CHUNK_SIZE);
+    const upserts = chunk.map(job => db.prepare(`INSERT INTO jobs
+      (title, company, location, work_mode, description, source_name, source_url, published_at, skills, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-      ON CONFLICT(source_url) DO UPDATE SET title=excluded.title, company=excluded.company, location=excluded.location,
-      work_mode=excluded.work_mode, description=excluded.description, published_at=excluded.published_at, skills=excluded.skills`)
-      .bind(job.title, job.company, job.location, job.work_mode, job.description, job.source_name, job.source_url, job.published_at, JSON.stringify(job.skills)).run();
-    const stored = await db.prepare("SELECT id FROM jobs WHERE source_url = ?").bind(job.source_url).first();
-    const match = calculateMatch(job, preferences);
-    await db.prepare(`INSERT INTO job_matches (job_id, score, matched_skills, missing_skills, recommendation, evaluated_at)
-      VALUES (?, ?, ?, ?, ?, datetime('now'))
-      ON CONFLICT(job_id) DO UPDATE SET score=excluded.score, matched_skills=excluded.matched_skills,
-      missing_skills=excluded.missing_skills, recommendation=excluded.recommendation, evaluated_at=datetime('now')`)
-      .bind(stored.id, match.score, JSON.stringify(match.matched_skills), JSON.stringify(match.missing_skills), match.recommendation).run();
-    savedCount++;
+      ON CONFLICT(source_url) DO UPDATE SET title=excluded.title, company=excluded.company,
+      location=excluded.location, work_mode=excluded.work_mode, description=excluded.description,
+      published_at=excluded.published_at, skills=excluded.skills`)
+      .bind(job.title, job.company, job.location, job.work_mode, job.description, job.source_name,
+        job.source_url, job.published_at, JSON.stringify(job.skills)));
+    await db.batch(upserts);
+
+    const placeholders = chunk.map(() => "?").join(",");
+    const urls = chunk.map(job => job.source_url);
+    const found = await db.prepare(`SELECT id, source_url FROM jobs WHERE source_url IN (${placeholders})`).bind(...urls).all();
+    const idByUrl = new Map((found.results || []).map(row => [row.source_url, row.id]));
+    const matchStatements = [];
+    for (const job of chunk) {
+      const id = idByUrl.get(job.source_url);
+      if (!id) continue;
+      const match = calculateMatch(job, preferences);
+      matchStatements.push(db.prepare(`INSERT INTO job_matches
+        (job_id, score, matched_skills, missing_skills, recommendation, evaluated_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(job_id) DO UPDATE SET score=excluded.score,
+        matched_skills=excluded.matched_skills, missing_skills=excluded.missing_skills,
+        recommendation=excluded.recommendation, evaluated_at=datetime('now')`)
+        .bind(id, match.score, JSON.stringify(match.matched_skills),
+          JSON.stringify(match.missing_skills), match.recommendation));
+    }
+    if (matchStatements.length) await db.batch(matchStatements);
+    savedCount += matchStatements.length;
   }
+
   const finished = new Date().toISOString();
   await db.prepare(`INSERT INTO discovery_runs (started_at, finished_at, source_count, fetched_count, saved_count, error_summary)
     VALUES (?, ?, ?, ?, ?, ?)`).bind(started, finished, feeds.length, raw.length, savedCount, JSON.stringify(errors)).run();
-  return { started_at: started, finished_at: finished, source_count: feeds.length, fetched_count: raw.length, saved_count: savedCount, matches: savedCount, errors };
+  return { started_at: started, finished_at: finished, source_count: feeds.length,
+    fetched_count: raw.length, processed_count: unique.length, saved_count: savedCount, matches: savedCount, errors };
 }
 async function listJobs(db, minScore) {
   const result = await db.prepare(`SELECT j.*, m.score, m.matched_skills, m.missing_skills, m.recommendation
