@@ -32,18 +32,10 @@ function loadPortalSelection() {
 function savePortalSelection() {
   try { localStorage.setItem(PORTAL_PREF_KEY, JSON.stringify(selectedPortals())); } catch {}
 }
-function buildNaukriSearchUrl() {
-  const terms = [...lines($("titles").value), ...lines($("skills").value)].slice(0, 8).join(" ");
-  const params = new URLSearchParams();
-  if (terms) params.set("keyword", terms);
-  const location = lines($("locations").value)[0];
-  if (location) params.set("location", location);
-  const years = $("experience").value;
-  if (years) params.set("experience", years);
-  return "https://www.naukri.com/jobs?" + params.toString();
-}
 async function loadStatus() {
   const s = await api("/api/status");
+  const naukri = (s.portal_options || []).find(x => x.id === "naukri");
+  $("naukriProviderStatus").textContent = naukri?.configured ? "Apify API · connected" : "Apify API · add provider key";
   $("connectionState").textContent = s.database.connected && s.hosting.connected ? "Connected" : "Connection issue";
   $("connectionState").className = "status-pill " + (s.database.connected && s.hosting.connected ? "ok" : "error");
   const rows = [
@@ -85,17 +77,10 @@ async function askKey() {
 async function discover() {
   try {
     const portals = selectedPortals();
-    const feedSources = portals.filter(id => FEED_PORTALS.includes(id));
-    if (portals.includes("naukri")) {
-      $("portalNotice").textContent = "Naukri opens in a new tab using your saved search preferences. Importing Naukri results is not enabled because no official public job-search API is available.";
-      window.open(buildNaukriSearchUrl(), "_blank", "noopener,noreferrer");
-    }
-    if (!feedSources.length) {
-      if (portals.includes("naukri")) return;
-      throw new Error("Select at least one supported job feed.");
-    }
-    const key=await askKey(); $("discover").disabled=true; $("discover").textContent="Discovering…";
-    const result=await api("/api/discover",{method:"POST",headers:{"x-api-key":key},body:JSON.stringify({selectedSources:feedSources})});
+    if (!portals.length) throw new Error("Select at least one job portal.");
+    $("discover").disabled=true; $("discover").textContent="Discovering…";
+    const key=await askKey();
+    const result=await api("/api/discover",{method:"POST",headers:{"x-api-key":key},body:JSON.stringify({selectedSources:portals})});
     const failed=(result.errors||[]).length;
     alert(`Discovery finished. Sources: ${result.source_count}; fetched: ${result.fetched_count}; saved/updated: ${result.saved_count}.${failed?" Failed sources: "+failed+". Check Recent discovery runs for details.":""}`);
     await refresh();
@@ -123,7 +108,6 @@ function safeUrl(v){try{const u=new URL(v);return ["https:","http:"].includes(u.
 async function refresh(){await Promise.all([loadJobs(),loadRuns(),loadStatus()]);}
 $("save").onclick=()=>savePreferences().catch(e=>alert(e.message));
 for (const id of ["portalArbeitnow","portalJobicy","portalNaukri"]) $(id).onchange=savePortalSelection;
-$("searchNaukri").onclick=()=>window.open(buildNaukriSearchUrl(), "_blank", "noopener,noreferrer");
 $("discover").onclick=discover;
 $("filter").onchange=renderJobs;
 $("keywordFilter").oninput=renderJobs;
