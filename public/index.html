@@ -9,14 +9,14 @@
 <header><div><h1>AI Job Finder</h1><p>Discover suitable public job listings and track your matches.</p></div><div class="header-actions"><button class="secondary theme-toggle" id="themeToggle" type="button" aria-label="Switch color theme">🌙 Dark mode</button><button id="discover">Discover now</button></div></header>
 <main>
 <section class="stats"><article><b id="jobCount">—</b><span>Jobs available</span></article><article><b id="matchCount">—</b><span>Recommended</span></article><article><b id="lastRun">—</b><span>Last discovery</span></article></section>
-<section class="panel"><div class="section-title"><h2>Job portal selection</h2><button class="secondary" id="searchNaukri" type="button">Search Naukri ↗</button></div>
-<p class="hint">Choose which supported feeds to fetch. Naukri is included as an official search option; it does not expose a public job-search API for direct import.</p>
+<section class="panel"><div class="section-title"><h2>Job portal selection</h2></div>
+<p class="hint">Select one or more sources. Naukri listings are retrieved through the configured Apify data provider and shown inside this dashboard.</p>
 <div class="portal-options">
 <label class="portal-option"><input type="checkbox" id="portalArbeitnow" value="arbeitnow" checked><span><strong>Arbeitnow</strong><small>Public job feed</small></span></label>
 <label class="portal-option"><input type="checkbox" id="portalJobicy" value="jobicy" checked><span><strong>Jobicy</strong><small>Public remote-job feed</small></span></label>
-<label class="portal-option"><input type="checkbox" id="portalNaukri" value="naukri"><span><strong>Naukri</strong><small>Open official keyword search (manual review)</small></span></label>
+<label class="portal-option"><input type="checkbox" id="portalNaukri" value="naukri"><span><strong>Naukri</strong><small id="naukriProviderStatus">Apify API · setup required</small></span></label>
 </div>
-<p id="portalNotice" class="hint" aria-live="polite">Discovery fetches only the selected supported feeds. Naukri search uses your saved job titles, skills, location and experience.</p>
+<p id="portalNotice" class="hint" aria-live="polite">Discovery fetches only the selected portals. Naukri search uses your saved job titles, skills, locations and experience, then ranks the returned listings against your saved preferences.</p>
 </section>
 <section class="panel connection-panel"><div class="section-title"><h2>Connected services &amp; job sources</h2><span id="connectionState" class="status-pill">Checking…</span></div><div id="connections" class="connections"><p class="muted">Checking deployment connections…</p></div><p class="hint">Your dashboard is hosted on Cloudflare Workers. Job preferences, listings and discovery history are stored in Cloudflare D1. No Supabase connection is used.</p></section>
 <section class="panel"><div class="section-title"><h2>Search preferences</h2><button class="secondary" id="save">Save preferences</button></div>
