@@ -13,15 +13,15 @@ function tag(xml, name) {
   return match ? cleanHtml(match[1]) : "";
 }
 function toJob(item, source) {
-  const tags = Array.isArray(item.tags) ? item.tags.join(", ") : (item.tags || "");
-  const published = item.published_at || item.publication_date || item.created_at || item.date || item.pubDate || null;
+  const tags = [Array.isArray(item.tags) ? item.tags.join(", ") : (item.tags || ""), item.jobIndustry, item.jobType, item.jobLevel].filter(Boolean).join(", ");
+  const published = item.published_at || item.publication_date || item.pubDate || item.created_at || item.date || null;
   return {
     title: item.title || item.position || item.jobTitle || "",
     url: item.url || item.link || item.jobUrl || "",
-    description: [cleanHtml(item.description || item.summary || ""), tags].filter(Boolean).join(" | "),
+    description: [cleanHtml(item.description || item.jobDescription || item.summary || ""), tags].filter(Boolean).join(" | "),
     published_at: typeof published === "number" ? new Date(published < 1e12 ? published * 1000 : published).toISOString() : published,
     company: item.company || item.company_name || item.companyName || "",
-    location: item.location || item.candidate_required_location || item.candidate_location || "",
+    location: item.location || item.jobGeo || item.jobLocation || item.candidate_required_location || item.candidate_location || "",
     work_mode: item.remote === true ? "remote" : (item.remote ? String(item.remote) : ""),
     source
   };
