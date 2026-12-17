@@ -1,0 +1,116 @@
+name: Deploy AIJobFinder to Cloudflare
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aijobfinder-cloudflare-production
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Validate source
+        run: npm run check
+
+      - name: Create or find Cloudflare D1 database
+        id: d1
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CF_API_TOKEN:-}" ] || [ -z "${CF_ACCOUNT_ID:-}" ]; then
+            echo "::error::Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID as GitHub Actions secrets."
+            exit 1
+          fi
+          response="$(curl --fail-with-body --silent --show-error \
+            --get "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/d1/database" \
+            -H "Authorization: Bearer $CF_API_TOKEN" -H "Content-Type: application/json")"
+          db_id="$(printf '%s' "$response" | jq -r '.result[] | select(.name == "aijobfinder-db") | .uuid' | head -n 1)"
+          if [ -z "$db_id" ]; then
+            created="$(curl --fail-with-body --silent --show-error \
+              "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/d1/database" \
+              -X POST -H "Authorization: Bearer $CF_API_TOKEN" \
+              -H "Content-Type: application/json" --data '{"name":"aijobfinder-db"}')"
+            db_id="$(printf '%s' "$created" | jq -r '.result.uuid // empty')"
+            if [ -z "$db_id" ]; then
+              echo "$created"
+              echo "::error::Cloudflare did not return a D1 database ID."
+              exit 1
+            fi
+          fi
+          echo "::add-mask::$db_id"
+          echo "database_id=$db_id" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare deployment config
+        env:
+          D1_DATABASE_ID: ${{ steps.d1.outputs.database_id }}
+        run: |
+          set -euo pipefail
+          sed "s/REPLACE_WITH_D1_DATABASE_ID/$D1_DATABASE_ID/" wrangler.toml > wrangler.deploy.toml
+          if grep -q "REPLACE_WITH_D1_DATABASE_ID" wrangler.deploy.toml; then
+            echo "::error::D1 database ID replacement failed."
+            exit 1
+          fi
+
+      - name: Apply D1 migrations
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx wrangler d1 migrations apply aijobfinder-db --remote --config wrangler.deploy.toml
+
+      - name: Configure application API key
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          APP_API_KEY: ${{ secrets.APP_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APP_API_KEY:-}" ]; then
+            echo "::error::Add APP_API_KEY as a GitHub Actions secret (use a long random value)."
+            exit 1
+          fi
+          printf '%s' "$APP_API_KEY" | npx wrangler secret put APP_API_KEY --config wrangler.deploy.toml
+
+      - name: Deploy Worker and dashboard
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx wrangler deploy --config wrangler.deploy.toml
+
+      - name: Verify deployment health
+        run: |
+          set -euo pipefail
+          url="https://ai-job-finder.${{ vars.CLOUDFLARE_WORKERS_SUBDOMAIN }}.workers.dev/api/health"
+          if [ -z "${{ vars.CLOUDFLARE_WORKERS_SUBDOMAIN }}" ]; then
+            echo "::notice::Set CLOUDFLARE_WORKERS_SUBDOMAIN to your workers.dev subdomain to enable automatic health verification."
+            exit 0
+          fi
+          for attempt in $(seq 1 12); do
+            if curl --fail --silent --show-error "$url"; then
+              echo
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Worker deployed, but the health endpoint did not respond successfully at $url"
+          exit 1
