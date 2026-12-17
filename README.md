@@ -8,7 +8,8 @@ A lightweight job discovery and matching MVP using **Cloudflare Workers + D1 + s
 - Fetches public job listings from Arbeitnow and Jobicy by default; supports permitted RSS, Atom and JSON feeds.
 - Normalizes and deduplicates listings, extracts technical skills and calculates transparent match scores.
 - Shows connected hosting, database, dashboard assets and job-source endpoints in the dashboard.
-- Supports keyword search, match-score filtering, manual discovery, daily scheduled discovery and persistent light/dark themes.
+- Supports selectable job-feed portals, keyword search, match-score filtering, manual discovery, daily scheduled discovery and persistent light/dark themes.
+- Opens Naukri's official job search using saved titles, skills, location and experience. Naukri listings are not imported automatically because Naukri does not publish a general public job-search API; do not scrape or bypass its access controls.
 - Keeps original job links and source attribution visible.
 
 **Source coverage:** Arbeitnow is focused mainly on Europe and remote roles. Jobicy provides remote roles with geographic eligibility filters and a seven-day publication window; its public API delays new listings by three hours. Results depend on what those providers currently publish and may not include India-specific onsite vacancies. The dashboard retains source attribution and original Jobicy listing URLs. Public synchronization is limited to once per day by the app's scheduled run. The app does not log in to job portals, bypass restrictions, or scrape pages that prohibit automated access.
@@ -53,7 +54,7 @@ Write endpoints require `APP_API_KEY`, entered in the dashboard when saving pref
 - `GET /api/status` — connected services and source endpoints
 - `GET /api/preferences`
 - `PUT /api/preferences` — requires `x-api-key`
-- `POST /api/discover` — requires `x-api-key`
+- `POST /api/discover` — requires `x-api-key`; accepts `{"selectedSources":["arbeitnow","jobicy"]}` to fetch only selected supported feeds
 - `GET /api/jobs?minScore=0`
 - `GET /api/runs`
 
