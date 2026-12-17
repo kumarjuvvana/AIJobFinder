@@ -7,9 +7,6 @@ directory = "./public"
 binding = "ASSETS"
 run_worker_first = true
 
-# Create the D1 database first:
-#   npx wrangler d1 create aijobfinder-db
-# Then replace the database_id placeholder below with the returned ID.
 [[d1_databases]]
 binding = "DB"
 database_name = "aijobfinder-db"
@@ -21,5 +18,5 @@ migrations_dir = "migrations"
 crons = ["30 0 * * *"]
 
 [vars]
-# Comma-separated HTTPS RSS/Atom/JSON feeds that explicitly permit automated access.
-# DISCOVERY_FEEDS = "https://example.com/jobs.rss"
+# Default public job sources; can be overridden with a comma-separated DISCOVERY_FEEDS value.
+DISCOVERY_FEEDS = "https://www.arbeitnow.com/api/job-board-api,https://remotive.com/api/remote-jobs?limit=100"
