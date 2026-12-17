@@ -3,7 +3,7 @@ import { fetchFeed } from "./sources/rss.js";
 
 const DEFAULT_FEEDS = [
   "https://www.arbeitnow.com/api/job-board-api",
-  "https://remotive.com/api/remote-jobs?limit=100"
+  "https://jobicy.com/api/jobs?count=100"
 ];
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
