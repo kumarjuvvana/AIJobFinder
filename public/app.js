@@ -88,14 +88,14 @@ async function discover() {
     const feedSources = portals.filter(id => FEED_PORTALS.includes(id));
     if (portals.includes("naukri")) {
       $("portalNotice").textContent = "Naukri opens in a new tab using your saved search preferences. Importing Naukri results is not enabled because no official public job-search API is available.";
+      window.open(buildNaukriSearchUrl(), "_blank", "noopener,noreferrer");
     }
     if (!feedSources.length) {
-      if (portals.includes("naukri")) { window.open(buildNaukriSearchUrl(), "_blank", "noopener,noreferrer"); return; }
+      if (portals.includes("naukri")) return;
       throw new Error("Select at least one supported job feed.");
     }
     const key=await askKey(); $("discover").disabled=true; $("discover").textContent="Discovering…";
     const result=await api("/api/discover",{method:"POST",headers:{"x-api-key":key},body:JSON.stringify({selectedSources:feedSources})});
-    if (portals.includes("naukri")) window.open(buildNaukriSearchUrl(), "_blank", "noopener,noreferrer");
     const failed=(result.errors||[]).length;
     alert(`Discovery finished. Sources: ${result.source_count}; fetched: ${result.fetched_count}; saved/updated: ${result.saved_count}.${failed?" Failed sources: "+failed+". Check Recent discovery runs for details.":""}`);
     await refresh();
