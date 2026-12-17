@@ -31,7 +31,7 @@ Required GitHub Actions secrets:
 - `APP_API_KEY`
 - `APIFY_API_TOKEN` (optional until Naukri is enabled)
 
-Add `APIFY_API_TOKEN` as a GitHub Actions secret to enable Naukri imports. The deployment workflow copies it into the Worker as a secret; it is never exposed to the browser. The Naukri provider is the Apify Actor `data-for-agents/naukri-jobs-scraper`, configured for saved job titles/skills, locations, experience, newest-first results and a 40-job cap per run. The Actor currently lists $0.35 per 1,000 jobs; Apify platform usage or plan charges may also apply. Review the Actor's terms, output and current pricing before use.
+Add `APIFY_API_TOKEN` as a GitHub Actions secret to enable Naukri imports. After adding or changing this secret, trigger a fresh deployment (a new push to `main`) so the Worker receives the latest value. The deployment workflow copies it into the Worker as a secret; it is never exposed to the browser. The Naukri provider is the Apify Actor `data-for-agents/naukri-jobs-scraper`, configured for saved job titles/skills, locations, experience, newest-first results and a 40-job cap per run. The Actor currently lists $0.35 per 1,000 jobs; Apify platform usage or plan charges may also apply. Review the Actor's terms, output and current pricing before use.
 
 The Worker is configured with two default public job sources in `wrangler.toml`. They can be overridden using the comma-separated `DISCOVERY_FEEDS` variable. Only use HTTPS feeds/APIs that permit automated access.
 
