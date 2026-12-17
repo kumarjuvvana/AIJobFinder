@@ -19,4 +19,4 @@ crons = ["30 0 * * *"]
 
 [vars]
 # Default public job sources; can be overridden with a comma-separated DISCOVERY_FEEDS value.
-DISCOVERY_FEEDS = "https://www.arbeitnow.com/api/job-board-api,https://remotive.com/api/remote-jobs?limit=100"
+DISCOVERY_FEEDS = "https://www.arbeitnow.com/api/job-board-api,https://jobicy.com/api/jobs?count=100"
