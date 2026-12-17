@@ -12,7 +12,7 @@ const authorized = (request, env) => Boolean(env.APP_API_KEY) && request.headers
 const getFeedSources = env => {
   const configured = (env.DISCOVERY_FEEDS || "").split(",").map(x => x.trim()).filter(Boolean);
   return (configured.length ? configured : DEFAULT_FEEDS).slice(0, 8).map(feed => {
-    const host = new URL(feed).hostname.replace(/^www\\./, "");
+    const host = new URL(feed).hostname.replace(/^www\./, "");
     const id = host.includes("arbeitnow") ? "arbeitnow" : host.includes("jobicy") ? "jobicy" : "custom-" + host.replace(/[^a-z0-9]+/g, "-");
     return { id, name: host, host, url: feed };
   });
