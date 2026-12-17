@@ -9,10 +9,15 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
 });
 const authorized = (request, env) => Boolean(env.APP_API_KEY) && request.headers.get("x-api-key") === env.APP_API_KEY;
-const getFeeds = env => {
+const getFeedSources = env => {
   const configured = (env.DISCOVERY_FEEDS || "").split(",").map(x => x.trim()).filter(Boolean);
-  return (configured.length ? configured : DEFAULT_FEEDS).slice(0, 8);
+  return (configured.length ? configured : DEFAULT_FEEDS).slice(0, 8).map(feed => {
+    const host = new URL(feed).hostname.replace(/^www\\./, "");
+    const id = host.includes("arbeitnow") ? "arbeitnow" : host.includes("jobicy") ? "jobicy" : "custom-" + host.replace(/[^a-z0-9]+/g, "-");
+    return { id, name: host, host, url: feed };
+  });
 };
+const getFeeds = env => getFeedSources(env).map(source => source.url);
 const DEFAULT_PREFERENCES = {
   id: 1,
   job_titles: ["Senior .NET Developer", "Full Stack Developer", "Technical Lead"],
@@ -73,15 +78,18 @@ function normalizeJob(item) {
     skills: extractSkills((item.title || "") + " " + description)
   };
 }
-async function discover(env) {
-  const db = requireDb(env), started = new Date().toISOString(), feeds = getFeeds(env);
+async function discover(env, selectedSources) {
+  const db = requireDb(env), started = new Date().toISOString();
+  const catalog = getFeedSources(env);
+  const selected = Array.isArray(selectedSources) ? selectedSources : catalog.map(source => source.id);
+  const feeds = catalog.filter(source => selected.includes(source.id));
   const raw = [], errors = [];
-  const results = await Promise.all(feeds.map(async feed => {
+  const results = await Promise.all(feeds.map(async source => {
     try {
-      const parsed = new URL(feed);
+      const parsed = new URL(source.url);
       if (parsed.protocol !== "https:") throw new Error("Only HTTPS feeds are allowed");
-      return { feed, jobs: await fetchFeed(feed) };
-    } catch (error) { return { feed, error: error.message }; }
+      return { feed: source.url, jobs: await fetchFeed(source.url) };
+    } catch (error) { return { feed: source.url, error: error.message }; }
   }));
   for (const result of results) {
     if (result.error) errors.push({ feed: result.feed, error: result.error });
@@ -155,7 +163,8 @@ export default {
           return json({ app: "AI Job Finder", hosting: { provider: "Cloudflare Workers", connected: true },
             database: { provider: "Cloudflare D1", binding: "DB", connected: Boolean(env.DB) },
             dashboard: { provider: "Cloudflare Worker Static Assets", binding: "ASSETS", connected: Boolean(env.ASSETS) },
-            job_sources: feeds, source_count: feeds.length, source_mode: (env.DISCOVERY_FEEDS || "").trim() ? "Configured feeds" : "Built-in public feeds" });
+            job_sources: getFeedSources(env), source_count: getFeedSources(env).length, source_mode: (env.DISCOVERY_FEEDS || "").trim() ? "Configured feeds" : "Built-in public feeds",
+            portal_options: [{ id: "naukri", name: "Naukri", mode: "official-search", fetch_supported: false, url: "https://www.naukri.com/" }] });
         }
         if (url.pathname === "/api/preferences" && request.method === "GET") return json(await getPreferences(db));
         if (url.pathname === "/api/preferences" && request.method === "PUT") {
@@ -169,7 +178,12 @@ export default {
         }
         if (url.pathname === "/api/discover" && request.method === "POST") {
           if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
-          return json(await discover(env));
+          const body = await request.json().catch(() => ({}));
+          const catalog = getFeedSources(env);
+          const selected = Array.isArray(body.selectedSources) ? body.selectedSources : catalog.map(source => source.id);
+          const valid = selected.filter(id => catalog.some(source => source.id === id));
+          if (!valid.length) return json({ error: "Select at least one supported feed portal. Naukri is currently available as an official search link, not an importable public feed." }, 400);
+          return json(await discover(env, valid));
         }
         if (url.pathname === "/api/jobs" && request.method === "GET") return json(await listJobs(db, Number(url.searchParams.get("minScore") || 0)));
         if (url.pathname === "/api/runs" && request.method === "GET") {
