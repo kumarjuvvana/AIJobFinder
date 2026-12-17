@@ -7,8 +7,7 @@ async function api(path, options={}) {
   if (!response.ok) throw new Error(data.error || response.statusText);
   return data;
 }
-function lines(value) { return value.split(/[,
-]/).map(x=>x.trim()).filter(Boolean); }
+function lines(value) { return value.split(",").flatMap(part=>part.split(String.fromCharCode(10))).map(x=>x.trim()).filter(Boolean); }
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   $("themeToggle").textContent = theme === "dark" ? "☀️ Light mode" : "🌙 Dark mode";
