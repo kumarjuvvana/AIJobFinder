@@ -23,12 +23,7 @@ function requireDb(env) {
   if (!env.DB) throw new Error("Cloudflare D1 binding DB is missing. Create the D1 database and configure wrangler.toml.");
   return env.DB;
 }
-async function getPreferences(db) {
-  const row = await db.prepare("SELECT * FROM job_preferences WHERE id = 1").first();
-  if (!row) {
-    await savePreferences(db, DEFAULT_PREFERENCES);
-    return DEFAULT_PREFERENCES;
-  }
+function parsePreferences(row) {
   return {
     ...row,
     job_titles: JSON.parse(row.job_titles || "[]"),
@@ -37,8 +32,17 @@ async function getPreferences(db) {
     work_modes: JSON.parse(row.work_modes || "[]")
   };
 }
+async function getPreferences(db) {
+  let row = await db.prepare("SELECT * FROM job_preferences WHERE id = 1").first();
+  if (!row) {
+    await savePreferences(db, DEFAULT_PREFERENCES);
+    row = await db.prepare("SELECT * FROM job_preferences WHERE id = 1").first();
+  }
+  return parsePreferences(row);
+}
 async function savePreferences(db, data) {
-  const current = await getPreferences(db).catch(() => DEFAULT_PREFERENCES);
+  const row = await db.prepare("SELECT * FROM job_preferences WHERE id = 1").first();
+  const current = row ? parsePreferences(row) : DEFAULT_PREFERENCES;
   const value = { ...current, ...data };
   await db.prepare(`INSERT INTO job_preferences
     (id, job_titles, skills, locations, work_modes, experience_years, min_match_score, schedule, salary_min, salary_max, updated_at)
