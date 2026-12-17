@@ -1,68 +1,159 @@
-import { createSupabase } from "./supabase.js";
 import { calculateMatch } from "./matcher.js";
 import { fetchFeed } from "./sources/rss.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
 });
-const authorized = (request, env) => env.APP_API_KEY && request.headers.get("x-api-key") === env.APP_API_KEY;
-function normalizeJob(item) {
-  const url = new URL(item.url);
+const authorized = (request, env) => Boolean(env.APP_API_KEY) && request.headers.get("x-api-key") === env.APP_API_KEY;
+
+const DEFAULT_PREFERENCES = {
+  id: 1,
+  job_titles: ["Senior .NET Developer", "Full Stack Developer", "Technical Lead"],
+  skills: [".NET", "C#", "ASP.NET Core", "Angular", "Node.js", "SQL Server", "Microservices"],
+  locations: ["Hyderabad", "Vijayawada", "Bengaluru", "Chennai"],
+  work_modes: ["remote", "hybrid", "onsite"],
+  experience_years: 18,
+  min_match_score: 75,
+  schedule: "manual",
+  salary_min: null,
+  salary_max: null
+};
+
+function requireDb(env) {
+  if (!env.DB) throw new Error("Cloudflare D1 binding DB is missing. Create the D1 database and configure wrangler.toml.");
+  return env.DB;
+}
+async function getPreferences(db) {
+  const row = await db.prepare("SELECT * FROM job_preferences WHERE id = 1").first();
+  if (!row) {
+    await savePreferences(db, DEFAULT_PREFERENCES);
+    return DEFAULT_PREFERENCES;
+  }
   return {
-    title: item.title.slice(0, 300), company: item.company || null,
-    location: item.location || null, work_mode: /remote|wfh/i.test(item.location || "") ? "remote" : null,
-    description: (item.description || "").slice(0, 12000),
-    source_name: item.source, source_url: url.toString(),
-    published_at: item.published_at && !Number.isNaN(Date.parse(item.published_at)) ? new Date(item.published_at).toISOString() : null,
-    skills: extractSkills(item.title + " " + (item.description || ""))
+    ...row,
+    job_titles: JSON.parse(row.job_titles || "[]"),
+    skills: JSON.parse(row.skills || "[]"),
+    locations: JSON.parse(row.locations || "[]"),
+    work_modes: JSON.parse(row.work_modes || "[]")
   };
 }
-const SKILLS = [".NET","C#","ASP.NET Core","Angular","Node.js","SQL Server","Microservices","Azure","AWS","Docker","Kubernetes","Java","Python","React","JavaScript","TypeScript","REST API","Git"];
+async function savePreferences(db, data) {
+  const current = await getPreferences(db).catch(() => DEFAULT_PREFERENCES);
+  const value = { ...current, ...data };
+  await db.prepare(`INSERT INTO job_preferences
+    (id, job_titles, skills, locations, work_modes, experience_years, min_match_score, schedule, salary_min, salary_max, updated_at)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(id) DO UPDATE SET
+      job_titles=excluded.job_titles, skills=excluded.skills, locations=excluded.locations,
+      work_modes=excluded.work_modes, experience_years=excluded.experience_years,
+      min_match_score=excluded.min_match_score, schedule=excluded.schedule,
+      salary_min=excluded.salary_min, salary_max=excluded.salary_max, updated_at=datetime('now')`)
+    .bind(JSON.stringify(value.job_titles), JSON.stringify(value.skills), JSON.stringify(value.locations),
+      JSON.stringify(value.work_modes), Number(value.experience_years), Number(value.min_match_score),
+      value.schedule, value.salary_min ?? null, value.salary_max ?? null).run();
+  return value;
+}
 function extractSkills(text) {
   const source = text.toLowerCase();
-  return SKILLS.filter(skill => source.includes(skill.toLowerCase()));
+  return [".NET","C#","ASP.NET Core","Angular","Node.js","SQL Server","Microservices","Azure","AWS","Docker","Kubernetes","Java","Python","React","JavaScript","TypeScript","REST API","Git"]
+    .filter(skill => source.includes(skill.toLowerCase()));
+}
+function normalizeJob(item) {
+  let url;
+  try { url = new URL(item.url); } catch { return null; }
+  if (!["https:", "http:"].includes(url.protocol)) return null;
+  const description = (item.description || "").slice(0, 12000);
+  return {
+    title: (item.title || "Untitled job").slice(0, 300),
+    company: item.company || null,
+    location: item.location || null,
+    work_mode: /remote|wfh/i.test((item.location || "") + " " + description) ? "remote" : null,
+    description,
+    source_name: item.source || url.hostname,
+    source_url: url.toString(),
+    published_at: item.published_at && !Number.isNaN(Date.parse(item.published_at)) ? new Date(item.published_at).toISOString() : null,
+    skills: extractSkills((item.title || "") + " " + description)
+  };
 }
 async function discover(env) {
-  const db = createSupabase(env);
+  const db = requireDb(env);
   const started = new Date().toISOString();
-  const feeds = (env.DISCOVERY_FEEDS || "").split(",").map(x => x.trim()).filter(Boolean);
-  let raw = [], errors = [];
-  for (const feed of feeds.slice(0, 8)) {
-    try { raw.push(...await fetchFeed(feed)); }
-    catch (error) { errors.push({ feed, error: error.message }); }
+  const feeds = (env.DISCOVERY_FEEDS || "").split(",").map(x => x.trim()).filter(Boolean).slice(0, 8);
+  const raw = [], errors = [];
+  for (const feed of feeds) {
+    try {
+      const parsed = new URL(feed);
+      if (parsed.protocol !== "https:") throw new Error("Only HTTPS feeds are allowed");
+      raw.push(...await fetchFeed(feed));
+    } catch (error) { errors.push({ feed, error: error.message }); }
   }
-  const jobs = raw.map(normalizeJob);
-  const unique = [...new Map(jobs.map(job => [job.source_url, job])).values()];
-  const saved = await db.saveJobs(unique);
-  const preferences = await db.getPreferences();
-  const matches = saved.map(job => ({ job_id: job.id, ...calculateMatch(job, preferences), evaluated_at: new Date().toISOString() }));
-  if (matches.length) await db.saveMatches(matches);
-  const run = { started_at: started, finished_at: new Date().toISOString(), source_count: feeds.length, fetched_count: raw.length, saved_count: saved.length, error_summary: errors };
-  await db.recordRun(run);
-  return { ...run, matches: matches.length, errors };
+  const unique = [...new Map(raw.map(normalizeJob).filter(Boolean).map(job => [job.source_url, job])).values()];
+  let savedCount = 0, matchCount = 0;
+  const preferences = await getPreferences(db);
+  for (const job of unique) {
+    await db.prepare(`INSERT INTO jobs (title, company, location, work_mode, description, source_name, source_url, published_at, skills, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(source_url) DO UPDATE SET title=excluded.title, company=excluded.company,
+      location=excluded.location, work_mode=excluded.work_mode, description=excluded.description,
+      published_at=excluded.published_at, skills=excluded.skills`)
+      .bind(job.title, job.company, job.location, job.work_mode, job.description, job.source_name,
+        job.source_url, job.published_at, JSON.stringify(job.skills)).run();
+    const stored = await db.prepare("SELECT id FROM jobs WHERE source_url = ?").bind(job.source_url).first();
+    const match = calculateMatch(job, preferences);
+    await db.prepare(`INSERT INTO job_matches (job_id, score, matched_skills, missing_skills, recommendation, evaluated_at)
+      VALUES (?, ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(job_id) DO UPDATE SET score=excluded.score, matched_skills=excluded.matched_skills,
+      missing_skills=excluded.missing_skills, recommendation=excluded.recommendation, evaluated_at=datetime('now')`)
+      .bind(stored.id, match.score, JSON.stringify(match.matched_skills),
+        JSON.stringify(match.missing_skills), match.recommendation).run();
+    savedCount++;
+    matchCount++;
+  }
+  const finished = new Date().toISOString();
+  await db.prepare(`INSERT INTO discovery_runs (started_at, finished_at, source_count, fetched_count, saved_count, error_summary)
+    VALUES (?, ?, ?, ?, ?, ?)`).bind(started, finished, feeds.length, raw.length, savedCount, JSON.stringify(errors)).run();
+  return { started_at: started, finished_at: finished, source_count: feeds.length, fetched_count: raw.length, saved_count: savedCount, matches: matchCount, errors };
+}
+async function listJobs(db, minScore) {
+  const result = await db.prepare(`SELECT j.*, m.score, m.matched_skills, m.missing_skills, m.recommendation
+    FROM jobs j LEFT JOIN job_matches m ON m.job_id = j.id
+    WHERE COALESCE(m.score, 0) >= ? ORDER BY COALESCE(m.score, 0) DESC, j.published_at DESC LIMIT 150`)
+    .bind(minScore).all();
+  return (result.results || []).map(row => ({
+    ...row,
+    skills: JSON.parse(row.skills || "[]"),
+    match: row.score === null ? null : {
+      score: row.score, matched_skills: JSON.parse(row.matched_skills || "[]"),
+      missing_skills: JSON.parse(row.missing_skills || "[]"), recommendation: row.recommendation
+    }
+  }));
 }
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
       if (url.pathname.startsWith("/api/")) {
-        const db = createSupabase(env);
-        if (url.pathname === "/api/health") return json({ ok: true, service: "AIJobFinder" });
-        if (url.pathname === "/api/preferences" && request.method === "GET") return json(await db.getPreferences());
+        const db = requireDb(env);
+        if (url.pathname === "/api/health") return json({ ok: true, service: "AIJobFinder", database: "Cloudflare D1" });
+        if (url.pathname === "/api/preferences" && request.method === "GET") return json(await getPreferences(db));
         if (url.pathname === "/api/preferences" && request.method === "PUT") {
           if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
           const data = await request.json();
           const allowed = ["job_titles","skills","locations","work_modes","experience_years","min_match_score","schedule","salary_min","salary_max"];
           const clean = Object.fromEntries(Object.entries(data).filter(([key]) => allowed.includes(key)));
-          if (clean.min_match_score !== undefined && (clean.min_match_score < 0 || clean.min_match_score > 100)) return json({ error: "min_match_score must be 0-100" }, 400);
-          return json(await db.savePreferences(clean));
+          if (clean.min_match_score !== undefined && (Number(clean.min_match_score) < 0 || Number(clean.min_match_score) > 100)) return json({ error: "min_match_score must be 0-100" }, 400);
+          if (clean.schedule && !["daily","manual"].includes(clean.schedule)) return json({ error: "schedule must be daily or manual" }, 400);
+          return json(await savePreferences(db, clean));
         }
         if (url.pathname === "/api/discover" && request.method === "POST") {
           if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
           return json(await discover(env));
         }
-        if (url.pathname === "/api/jobs" && request.method === "GET") return json(await db.listJobs(Number(url.searchParams.get("minScore") || 0)));
-        if (url.pathname === "/api/runs" && request.method === "GET") return json(await db.listRuns());
+        if (url.pathname === "/api/jobs" && request.method === "GET") return json(await listJobs(db, Number(url.searchParams.get("minScore") || 0)));
+        if (url.pathname === "/api/runs" && request.method === "GET") {
+          const result = await db.prepare("SELECT * FROM discovery_runs ORDER BY started_at DESC LIMIT 10").all();
+          return json(result.results || []);
+        }
         return json({ error: "Not found" }, 404);
       }
       return env.ASSETS.fetch(request);
@@ -71,6 +162,9 @@ export default {
     }
   },
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(discover(env));
+    ctx.waitUntil((async () => {
+      const preferences = await getPreferences(requireDb(env));
+      if (preferences.schedule === "daily") await discover(env);
+    })());
   }
 };
