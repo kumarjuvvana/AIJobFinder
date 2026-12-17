@@ -7,10 +7,19 @@ directory = "./public"
 binding = "ASSETS"
 run_worker_first = true
 
+# Create the D1 database first:
+#   npx wrangler d1 create aijobfinder-db
+# Then replace the database_id placeholder below with the returned ID.
+[[d1_databases]]
+binding = "DB"
+database_name = "aijobfinder-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
 [triggers]
-crons = ["0 0 * * *"]
+# 00:30 UTC = 06:00 India Standard Time
+crons = ["30 0 * * *"]
 
 [vars]
-MIN_MATCH_SCORE = "75"
-# Add permitted public RSS/Atom/JSON feed URLs as a comma-separated variable in Cloudflare.
+# Comma-separated HTTPS RSS/Atom/JSON feeds that explicitly permit automated access.
 # DISCOVERY_FEEDS = "https://example.com/jobs.rss"
