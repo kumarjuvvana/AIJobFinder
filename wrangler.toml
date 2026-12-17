@@ -1,0 +1,16 @@
+name = "ai-job-finder"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[triggers]
+crons = ["0 0 * * *"]
+
+[vars]
+MIN_MATCH_SCORE = "75"
+# Add permitted public RSS/Atom/JSON feed URLs as a comma-separated variable in Cloudflare.
+# DISCOVERY_FEEDS = "https://example.com/jobs.rss"
