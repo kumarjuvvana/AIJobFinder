@@ -1,5 +1,7 @@
 let apiKey = "";
 let allJobs = [];
+const PORTAL_PREF_KEY = "aijobfinder-selected-portals";
+const FEED_PORTALS = ["arbeitnow", "jobicy"];
 const $ = id => document.getElementById(id);
 async function api(path, options={}) {
   const response = await fetch(path, { ...options, headers: { "content-type":"application/json", ...(options.headers||{}) } });
@@ -18,6 +20,27 @@ function initTheme() {
   let saved = "light";
   try { saved = localStorage.getItem("aijobfinder-theme") || "light"; } catch {}
   applyTheme(saved === "dark" ? "dark" : "light");
+}
+function selectedPortals() {
+  return ["arbeitnow","jobicy","naukri"].filter(id => $("portal" + id[0].toUpperCase() + id.slice(1)).checked);
+}
+function loadPortalSelection() {
+  let saved = FEED_PORTALS;
+  try { const raw = localStorage.getItem(PORTAL_PREF_KEY); if (raw) saved = JSON.parse(raw); } catch {}
+  for (const id of ["arbeitnow","jobicy","naukri"]) $("portal" + id[0].toUpperCase() + id.slice(1)).checked = saved.includes(id);
+}
+function savePortalSelection() {
+  try { localStorage.setItem(PORTAL_PREF_KEY, JSON.stringify(selectedPortals())); } catch {}
+}
+function buildNaukriSearchUrl() {
+  const terms = [...lines($("titles").value), ...lines($("skills").value)].slice(0, 8).join(" ");
+  const params = new URLSearchParams();
+  if (terms) params.set("keyword", terms);
+  const location = lines($("locations").value)[0];
+  if (location) params.set("location", location);
+  const years = $("experience").value;
+  if (years) params.set("experience", years);
+  return "https://www.naukri.com/jobs?" + params.toString();
 }
 async function loadStatus() {
   const s = await api("/api/status");
@@ -61,8 +84,18 @@ async function askKey() {
 }
 async function discover() {
   try {
+    const portals = selectedPortals();
+    const feedSources = portals.filter(id => FEED_PORTALS.includes(id));
+    if (portals.includes("naukri")) {
+      $("portalNotice").textContent = "Naukri opens in a new tab using your saved search preferences. Importing Naukri results is not enabled because no official public job-search API is available.";
+    }
+    if (!feedSources.length) {
+      if (portals.includes("naukri")) { window.open(buildNaukriSearchUrl(), "_blank", "noopener,noreferrer"); return; }
+      throw new Error("Select at least one supported job feed.");
+    }
     const key=await askKey(); $("discover").disabled=true; $("discover").textContent="Discovering…";
-    const result=await api("/api/discover",{method:"POST",headers:{"x-api-key":key}});
+    const result=await api("/api/discover",{method:"POST",headers:{"x-api-key":key},body:JSON.stringify({selectedSources:feedSources})});
+    if (portals.includes("naukri")) window.open(buildNaukriSearchUrl(), "_blank", "noopener,noreferrer");
     const failed=(result.errors||[]).length;
     alert(`Discovery finished. Sources: ${result.source_count}; fetched: ${result.fetched_count}; saved/updated: ${result.saved_count}.${failed?" Failed sources: "+failed+". Check Recent discovery runs for details.":""}`);
     await refresh();
@@ -89,9 +122,12 @@ function escapeHtml(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;",
 function safeUrl(v){try{const u=new URL(v);return ["https:","http:"].includes(u.protocol)?u.href:"#";}catch{return "#";}}
 async function refresh(){await Promise.all([loadJobs(),loadRuns(),loadStatus()]);}
 $("save").onclick=()=>savePreferences().catch(e=>alert(e.message));
+for (const id of ["portalArbeitnow","portalJobicy","portalNaukri"]) $(id).onchange=savePortalSelection;
+$("searchNaukri").onclick=()=>window.open(buildNaukriSearchUrl(), "_blank", "noopener,noreferrer");
 $("discover").onclick=discover;
 $("filter").onchange=renderJobs;
 $("keywordFilter").oninput=renderJobs;
 $("themeToggle").onclick=()=>applyTheme(document.documentElement.dataset.theme==="dark"?"light":"dark");
 initTheme();
+loadPortalSelection();
 loadPreferences().then(refresh).catch(e=>alert("Setup required: "+e.message));
