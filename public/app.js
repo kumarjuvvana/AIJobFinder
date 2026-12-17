@@ -1,4 +1,5 @@
 let apiKey = "";
+let allJobs = [];
 const $ = id => document.getElementById(id);
 async function api(path, options={}) {
   const response = await fetch(path, { ...options, headers: { "content-type":"application/json", ...(options.headers||{}) } });
@@ -6,7 +7,31 @@ async function api(path, options={}) {
   if (!response.ok) throw new Error(data.error || response.statusText);
   return data;
 }
-function lines(value) { return value.split(/[,\n]/).map(x=>x.trim()).filter(Boolean); }
+function lines(value) { return value.split(/[,
+]/).map(x=>x.trim()).filter(Boolean); }
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  $("themeToggle").textContent = theme === "dark" ? "☀️ Light mode" : "🌙 Dark mode";
+  $("themeToggle").setAttribute("aria-label", theme === "dark" ? "Switch to light mode" : "Switch to dark mode");
+  try { localStorage.setItem("aijobfinder-theme", theme); } catch {}
+}
+function initTheme() {
+  let saved = "light";
+  try { saved = localStorage.getItem("aijobfinder-theme") || "light"; } catch {}
+  applyTheme(saved === "dark" ? "dark" : "light");
+}
+async function loadStatus() {
+  const s = await api("/api/status");
+  $("connectionState").textContent = s.database.connected && s.hosting.connected ? "Connected" : "Connection issue";
+  $("connectionState").className = "status-pill " + (s.database.connected && s.hosting.connected ? "ok" : "error");
+  const rows = [
+    ["Hosting", s.hosting.provider, s.hosting.connected, "Application and API"],
+    ["Database", s.database.provider + " (" + s.database.binding + ")", s.database.connected, "Preferences, jobs and run history"],
+    ["Dashboard assets", s.dashboard.provider, s.dashboard.connected, "HTML, CSS and JavaScript"]
+  ];
+  $("connections").innerHTML = rows.map(([name,provider,ok,detail]) => `<div class="connection-row"><span class="connection-dot ${ok?"ok":"bad"}"></span><div><strong>${escapeHtml(name)}</strong><small>${escapeHtml(provider)} · ${escapeHtml(detail)}</small></div><b class="connection-result">${ok?"Connected":"Unavailable"}</b></div>`).join("") +
+    `<div class="source-list"><strong>Job discovery sources · ${s.source_mode}</strong><div>${s.job_sources.map(x=>`<a href="${safeUrl(x.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(x.name)}</a>`).join("")}</div></div>`;
+}
 async function loadPreferences() {
   const p = await api("/api/preferences");
   $("titles").value=(p.job_titles||[]).join(", ");
@@ -14,8 +39,8 @@ async function loadPreferences() {
   $("locations").value=(p.locations||[]).join(", ");
   $("modes").value=(p.work_modes||[]).join(", ");
   $("experience").value=p.experience_years ?? 18;
-  $("threshold").value=p.min_match_score ?? 75;
-  $("schedule").value=p.schedule || "daily";
+  $("threshold").value=p.min_match_score ?? 60;
+  $("schedule").value=p.schedule || "manual";
 }
 async function savePreferences() {
   const key = await askKey();
@@ -25,7 +50,7 @@ async function savePreferences() {
     experience_years:Number($("experience").value),min_match_score:Number($("threshold").value),
     schedule:$("schedule").value
   })});
-  alert("Preferences saved.");
+  alert("Preferences saved to Cloudflare D1.");
 }
 async function askKey() {
   if(apiKey) return apiKey;
@@ -36,28 +61,38 @@ async function askKey() {
   });
 }
 async function discover() {
-  try { const key=await askKey(); $("discover").disabled=true; $("discover").textContent="Discovering…";
+  try {
+    const key=await askKey(); $("discover").disabled=true; $("discover").textContent="Discovering…";
     const result=await api("/api/discover",{method:"POST",headers:{"x-api-key":key}});
-    alert(`Discovery complete. Fetched: ${result.fetched_count}, saved: ${result.saved_count}, matches: ${result.matches}`);
+    const failed=(result.errors||[]).length;
+    alert(`Discovery finished. Sources: ${result.source_count}; fetched: ${result.fetched_count}; saved/updated: ${result.saved_count}.${failed?" Failed sources: "+failed+". Check Recent discovery runs for details.":""}`);
     await refresh();
   } catch(e) { alert(e.message); }
   finally { $("discover").disabled=false; $("discover").textContent="Discover now"; }
 }
-async function loadJobs() {
-  const jobs=await api("/api/jobs?minScore="+$("filter").value);
-  $("jobCount").textContent=jobs.length;
-  $("matchCount").textContent=jobs.filter(j=>j.match?.recommendation==="recommended").length;
-  $("jobs").innerHTML=jobs.length?jobs.map(j=>`<article class="job"><div><h3>${escapeHtml(j.title)}</h3><p>${escapeHtml(j.company||"Company not specified")} · ${escapeHtml(j.location||"Location not specified")}</p><p>${escapeHtml((j.description||"").slice(0,260))}</p><p>${(j.match?.matched_skills||[]).map(s=>`<span class="pill">${escapeHtml(s)}</span>`).join(" ")}</p><a href="${safeUrl(j.source_url)}" target="_blank" rel="noopener noreferrer">View original job ↗</a></div><div class="score">${j.match?.score??0}%</div></article>`).join(""):'<p class="muted">No matching jobs yet. Configure a permitted feed and run discovery.</p>';
+function renderJobs() {
+  const min=Number($("filter").value||0), query=$("keywordFilter").value.trim().toLowerCase();
+  const jobs=allJobs.filter(j=>(j.match?.score??0)>=min && (!query || [j.title,j.company,j.location,j.description,(j.skills||[]).join(" ")].join(" ").toLowerCase().includes(query)));
+  $("jobCount").textContent=allJobs.length;
+  $("matchCount").textContent=allJobs.filter(j=>j.match?.recommendation==="recommended").length;
+  $("jobs").innerHTML=jobs.length?jobs.map(j=>`<article class="job"><div><h3>${escapeHtml(j.title)}</h3><p>${escapeHtml(j.company||"Company not specified")} · ${escapeHtml(j.location||"Location not specified")}</p><p>${escapeHtml((j.description||"").slice(0,260))}${(j.description||"").length>260?"…":""}</p><p>${(j.match?.matched_skills||[]).map(s=>`<span class="pill">${escapeHtml(s)}</span>`).join(" ")}</p><p class="source-label">Source: ${escapeHtml(j.source_name||"Job board")}</p><a href="${safeUrl(j.source_url)}" target="_blank" rel="noopener noreferrer">View original job ↗</a></div><div class="score">${Math.round(j.match?.score??0)}%</div></article>`).join(""):'<div class="empty-state"><strong>No jobs match this view yet.</strong><p>Try “All jobs”, clear the keyword search, or run Discover now to fetch fresh listings from the connected sources.</p></div>';
 }
+async function loadJobs() { allJobs=await api("/api/jobs?minScore=0"); renderJobs(); }
 async function loadRuns() {
   const runs=await api("/api/runs");
   $("lastRun").textContent=runs[0]?new Date(runs[0].finished_at||runs[0].started_at).toLocaleString():"Never";
-  $("runs").innerHTML=runs.length?runs.map(r=>`<p>${new Date(r.started_at).toLocaleString()} — fetched ${r.fetched_count}, saved ${r.saved_count}</p>`).join(""):"No runs yet.";
+  $("runs").innerHTML=runs.length?runs.map(r=>{
+    let errors=[]; try { errors=JSON.parse(r.error_summary||"[]"); } catch {}
+    return `<div class="run-row"><span>${new Date(r.started_at).toLocaleString()} — fetched ${r.fetched_count}, saved ${r.saved_count}</span>${errors.length?`<small class="run-error">${errors.map(e=>escapeHtml(e.feed+": "+e.error)).join(" · ")}</small>`:"<small class='run-ok'>All configured sources responded.</small>"}</div>`;
+  }).join(""):"No runs yet. Select Discover now to fetch jobs.";
 }
-function escapeHtml(v){return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function escapeHtml(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function safeUrl(v){try{const u=new URL(v);return ["https:","http:"].includes(u.protocol)?u.href:"#";}catch{return "#";}}
-async function refresh(){await Promise.all([loadJobs(),loadRuns()]);}
+async function refresh(){await Promise.all([loadJobs(),loadRuns(),loadStatus()]);}
 $("save").onclick=()=>savePreferences().catch(e=>alert(e.message));
 $("discover").onclick=discover;
-$("filter").onchange=loadJobs;
+$("filter").onchange=renderJobs;
+$("keywordFilter").oninput=renderJobs;
+$("themeToggle").onclick=()=>applyTheme(document.documentElement.dataset.theme==="dark"?"light":"dark");
+initTheme();
 loadPreferences().then(refresh).catch(e=>alert("Setup required: "+e.message));
