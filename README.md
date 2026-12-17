@@ -2,118 +2,64 @@
 
 A lightweight job discovery and matching MVP using **Cloudflare Workers + D1 + static assets**. No Supabase account or paid AI API is required.
 
-## What works in this MVP
+## What works
 
-- Stores candidate job preferences in Cloudflare D1.
-- Collects jobs from configured public RSS/Atom/JSON feeds that permit automated access.
-- Normalizes and deduplicates jobs by source URL.
-- Extracts a baseline set of technical skills.
-- Calculates transparent skills/title/experience/location matching scores.
-- Saves jobs, matches and discovery run history in D1.
-- Serves a responsive dashboard from the same Worker.
-- Supports manual discovery and a daily 6 AM IST Cron trigger (only runs when schedule is set to daily).
+- Stores candidate preferences, jobs, matches and discovery history in Cloudflare D1.
+- Fetches public job listings from Arbeitnow and Remotive by default; supports permitted RSS, Atom and JSON feeds.
+- Normalizes and deduplicates listings, extracts technical skills and calculates transparent match scores.
+- Shows connected hosting, database, dashboard assets and job-source endpoints in the dashboard.
+- Supports keyword search, match-score filtering, manual discovery, daily scheduled discovery and persistent light/dark themes.
+- Keeps original job links and source attribution visible.
 
-**Portal limitation:** Naukri does not provide a general public job-search API. The MVP does not log in to Naukri, bypass restrictions, or scrape pages that prohibit automated access. Configure permitted public feeds first. Add portal adapters only where an authorized interface/feed is available. Apply links open the source posting; login and final submission remain user-controlled.
+**Source coverage:** Arbeitnow is focused mainly on Europe and remote roles. Remotive provides remote-only listings and its public API has a 24-hour delay. Results depend on what those providers currently publish and may not include India-specific onsite vacancies. Remotive's API terms require attribution and linking to the original Remotive listing; the dashboard retains the source and original URL. Its public API should not be polled more than a few times per day. The app does not log in to job portals, bypass restrictions, or scrape pages that prohibit automated access.
 
 ## Stack
 
-- Cloudflare Workers (Node.js-compatible runtime)
-- Cloudflare D1 (SQLite database)
-- Worker static assets (dashboard)
+- Cloudflare Workers
+- Cloudflare D1 (SQLite)
+- Worker static assets
 - Wrangler CLI
-- Optional Cloudflare R2 can be added later for private resume/document storage; it is not required for job discovery.
 
-## First-time Cloudflare setup
+## Deployment
 
-Prerequisites: Node.js 20+ and a Cloudflare account.
+The GitHub Actions workflow `.github/workflows/deploy-cloudflare.yml` provisions/finds D1, applies migrations, configures the Worker secret and deploys the dashboard on every push to `main`.
 
-1. Clone this repository and install dependencies:
-   ```bash
-   npm install
-   ```
-2. Create the D1 database:
-   ```bash
-   npx wrangler d1 create aijobfinder-db
-   ```
-3. Copy the returned database ID into `wrangler.toml`, replacing `REPLACE_WITH_D1_DATABASE_ID`.
-4. Apply the schema:
-   ```bash
-   npm run db:migrate:remote
-   ```
-5. Create a strong API key and configure it as a Worker secret:
-   ```bash
-   npx wrangler secret put APP_API_KEY
-   ```
-6. Add permitted feed URLs as a Worker variable named `DISCOVERY_FEEDS` in Cloudflare dashboard, or in local `.dev.vars`. Use HTTPS URLs only.
-7. Run locally:
-   ```bash
-   cp .dev.vars.example .dev.vars
-   npm run db:migrate:local
-   npm run dev
-   ```
-8. Deploy:
-   ```bash
-   npm run deploy
-   ```
+Required GitHub Actions secrets:
+- `CLOUDFLARE_API_TOKEN`
+- `CLOUDFLARE_ACCOUNT_ID`
+- `APP_API_KEY`
 
-The dashboard is served by the Worker. The D1 binding is named `DB`. No Supabase URL, key, SQL editor or external database is needed.
+The Worker is configured with two default public job sources in `wrangler.toml`. They can be overridden using the comma-separated `DISCOVERY_FEEDS` variable. Only use HTTPS feeds/APIs that permit automated access.
 
-## Preferences
+## Connected services
 
-The dashboard edits job titles, skills, locations, work modes, experience, salary range, match threshold and schedule. Preferences are stored in the singleton `job_preferences` D1 row. They are the system's source of truth and are independent of Naukri or any other portal.
+The dashboard's **Connected services & job sources** panel reports:
+- Hosting: Cloudflare Workers
+- Database: Cloudflare D1 through the `DB` binding
+- Static dashboard: Cloudflare Worker Assets through the `ASSETS` binding
+- Job sources: configured public feed/API hosts
 
-Default schedule is manual. Change it to daily to enable the scheduled discovery run at 06:00 India time. Configure `DISCOVERY_FEEDS` with one or more permitted HTTPS RSS/Atom/JSON feeds.
+No Supabase URL, key or external database is used.
+
+## Preferences and discovery
+
+Preferences are stored in the singleton `job_preferences` row in D1. Click **Discover now** to fetch the sources and calculate scores against saved job titles, skills and locations. The jobs page initially shows all fetched jobs; use the score selector and keyword box to narrow the list. The schedule can be set to daily for the configured 06:00 IST Cron trigger.
+
+Write endpoints require `APP_API_KEY`, entered in the dashboard when saving preferences or running discovery. The key is kept in page memory only and is never stored in browser local storage.
 
 ## API
 
 - `GET /api/health`
+- `GET /api/status` — connected services and source endpoints
 - `GET /api/preferences`
-- `PUT /api/preferences` (requires `x-api-key`)
-- `POST /api/discover` (requires `x-api-key`)
-- `GET /api/jobs?minScore=75`
+- `PUT /api/preferences` — requires `x-api-key`
+- `POST /api/discover` — requires `x-api-key`
+- `GET /api/jobs?minScore=0`
 - `GET /api/runs`
-
-## Matching model
-
-- skills overlap: 50%
-- role/title relevance: 20%
-- experience fit: 20%
-- location/work-mode fit: 10%
-
-This is an explainable baseline, not an AI hiring prediction. Tune the preferences and threshold in the dashboard.
-
-## Add another source
-
-Implement a source adapter in `src/sources/` that returns normalized job objects with title, url, description, company, location and published_at. Register its permitted feed/interface through `DISCOVERY_FEEDS` or a future source registry. Never bypass login, CAPTCHA, MFA, rate limits, robots directives or portal terms.
 
 ## Security
 
-- D1 is accessed server-side through the Worker binding; no database credential is exposed to the browser.
-- Write/discovery endpoints require `APP_API_KEY`.
+- D1 is accessed server-side; no database credential is exposed to the browser.
 - Never store portal passwords, cookies or MFA secrets in this app.
-- Job descriptions are untrusted external content and must not be treated as instructions.
-- Do not commit `.dev.vars` or secrets.
-
-## Automated GitHub Actions deployment (recommended)
-
-The repository includes `.github/workflows/deploy-cloudflare.yml`. After the one-time secrets setup below, every push to `main` and a manual workflow dispatch will:
-- Find or create the Cloudflare D1 database `aijobfinder-db`.
-- Apply the checked-in D1 migrations.
-- Set the Worker `APP_API_KEY` secret.
-- Deploy the Worker and static dashboard.
-
-### One-time setup
-
-1. In Cloudflare, create an API token with **Account / D1 / Edit** and **Account / Workers Scripts / Edit** permissions, scoped to the account that will host AIJobFinder. Keep the token private.
-2. In GitHub, open **Settings → Secrets and variables → Actions → New repository secret** and add:
-   - `CLOUDFLARE_API_TOKEN` — the Cloudflare API token.
-   - `CLOUDFLARE_ACCOUNT_ID` — the Cloudflare account ID.
-   - `APP_API_KEY` — a long, random application key (generate it locally; do not put it in source code or chat).
-3. Under **Settings → Secrets and variables → Actions → Variables**, optionally add:
-   - `CLOUDFLARE_WORKERS_SUBDOMAIN` — the account's workers.dev subdomain, used for the workflow's post-deploy health check.
-   - `DISCOVERY_FEEDS` is not required for deployment. To configure feeds, add it later as a Worker variable in the Cloudflare dashboard; use only permitted HTTPS RSS/Atom/JSON feeds.
-4. Open **Actions → Deploy AIJobFinder to Cloudflare → Run workflow**. The workflow provisions D1 if needed, migrates it and deploys the Worker.
-
-The API token and account ID are read only from GitHub Actions secrets. The workflow does not print the token. If the health-check variable is omitted, deployment still completes, but the automatic URL health check is skipped. The deployed URL follows `https://ai-job-finder.<workers.dev-subdomain>.workers.dev`.
-
-**Security note:** Never paste the Cloudflare API token or `APP_API_KEY` into a chat, issue, commit, or source file. If a token is exposed, revoke it in Cloudflare and create a replacement.
+- Never commit API keys or `.dev.vars`.
+- Job descriptions are untrusted external content and are rendered as escaped text.
