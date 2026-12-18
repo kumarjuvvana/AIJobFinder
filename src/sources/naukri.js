@@ -1,4 +1,5 @@
 // Naukri has no public search API, so listings come from an Apify Actor (public listings only).
+import { resolveLocations } from "../locations.js";
 const ACTOR = "data-for-agents~naukri-jobs-scraper";
 const DEFAULT_API = "https://api.apify.com/v2";
 export const TERMINAL_STATUSES = ["SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"];
@@ -15,20 +16,27 @@ async function apify(env, path, init = {}) {
   return response.json();
 }
 
+const NAUKRI_MODES = { remote: "remote", hybrid: "hybrid", onsite: "office", office: "office" };
+const PER_SEARCH_JOBS = 70;
+
 export function buildNaukriInput(env, preferences) {
   const titles = (preferences.job_titles || []).map(x => String(x).trim()).filter(Boolean);
   const skills = (preferences.skills || []).map(x => String(x).trim()).filter(Boolean);
-  const keywords = [...new Set([...titles, ...skills])].slice(0, 6);
-  if (!keywords.length) throw new Error("Add at least one job title or keyword in Search preferences.");
-  // maxJobs is shared by all searches in one run (0 = unlimited). Default gives each keyword a useful share.
-  const maxJobs = env.NAUKRI_MAX_JOBS !== undefined && env.NAUKRI_MAX_JOBS !== "" ? Number(env.NAUKRI_MAX_JOBS) : 200;
+  // Each keyword is a separate Naukri search, so use job titles only. Bare skills (".NET", "C#") return unrelated roles;
+  // skills are used to score and rank the results instead. Fall back to skills only when no title is set.
+  const keywords = [...new Set(titles.length ? titles : skills.slice(0, 3))].slice(0, 6);
+  if (!keywords.length) throw new Error("Add at least one job title in Search preferences.");
+  // Naukri filters by one work mode; when several are wanted, fetch all and let the app filter.
+  const modes = [...new Set((preferences.work_modes || []).map(m => NAUKRI_MODES[String(m).trim().toLowerCase()]).filter(Boolean))];
+  // maxJobs is shared by all searches in one run (0 = unlimited), so size it by the number of searches.
+  const configured = env.NAUKRI_MAX_JOBS !== undefined && env.NAUKRI_MAX_JOBS !== "" ? Number(env.NAUKRI_MAX_JOBS) : NaN;
+  const maxJobs = Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : Math.min(500, keywords.length * PER_SEARCH_JOBS);
   return {
     keywords,
-    locations: (preferences.locations || []).slice(0, 5),
+    locations: resolveLocations(preferences.locations).cities.slice(0, 5),
     experienceYears: Math.max(0, Math.min(30, Math.round(Number(preferences.experience_years || 0)))),
-    postedWithin: "7d", jobType: "fulltime", workMode: "any", sortBy: "date",
-    maxJobs: Number.isFinite(maxJobs) && maxJobs >= 0 ? Math.floor(maxJobs) : 200,
-    onlyNewJobs: false, includeDescriptions: true
+    postedWithin: "7d", jobType: "fulltime", workMode: modes.length === 1 ? modes[0] : "any", sortBy: "relevance",
+    maxJobs, onlyNewJobs: false, includeDescriptions: true
   };
 }
 

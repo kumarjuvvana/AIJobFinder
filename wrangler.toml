@@ -13,6 +13,9 @@ database_name = "aijobfinder-db"
 database_id = "REPLACE_WITH_D1_DATABASE_ID"
 migrations_dir = "migrations"
 
+[observability]
+enabled = true
+
 [triggers]
 # 00:30 UTC = 06:00 India Standard Time
 crons = ["30 0 * * *"]

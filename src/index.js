@@ -1,4 +1,5 @@
 import { calculateMatch } from "./matcher.js";
+import { resolveLocations } from "./locations.js";
 import { fetchFeed } from "./sources/rss.js";
 import { startNaukriRun, getNaukriRun, getNaukriItems, TERMINAL_STATUSES } from "./sources/naukri.js";
 
@@ -71,9 +72,15 @@ function normalizeJob(item) {
   const description = (item.description || "").slice(0, 12000);
   const dateValue = item.published_at || item.posted_at || item.posted_date || null;
   const published = dateValue && !Number.isNaN(Date.parse(dateValue)) ? new Date(dateValue).toISOString() : null;
+  const years = value => value === null || value === undefined || value === "" || !Number.isFinite(Number(value)) ? null : Number(value);
+  let applyUrl = null;
+  try { const a = new URL(item.apply_url); if (["https:", "http:"].includes(a.protocol)) applyUrl = a.toString(); } catch {}
+  const workMode = item.work_mode || (/remote|wfh/i.test((item.location || "") + " " + description) ? "remote" : null);
   return {
     title: (item.title || "Untitled job").slice(0, 300), company: item.company || null, location: item.location || null,
-    work_mode: item.work_mode || (/remote|wfh/i.test((item.location || "") + " " + description) ? "remote" : null),
+    work_mode: workMode === "office" ? "onsite" : workMode, // the portal says "office"; preferences say "onsite"
+    experience_min: years(item.experience_min), experience_max: years(item.experience_max),
+    experience_text: item.experience_text || null, salary_text: item.salary_text || null, apply_url: applyUrl,
     description, source_name: item.source || url.hostname, source_url: url.toString(), published_at: published,
     skills: [...new Set([...(Array.isArray(item.skills) ? item.skills : []), ...extractSkills((item.title || "") + " " + description)])]
   };
@@ -93,13 +100,17 @@ async function importJobs(db, preferences, rawJobs) {
     for (const job of unique.slice(offset, offset + CHUNK_SIZE)) {
       const match = calculateMatch(job, preferences);
       statements.push(db.prepare(`INSERT INTO jobs
-        (title, company, location, work_mode, description, source_name, source_url, published_at, skills, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        (title, company, location, work_mode, description, source_name, source_url, published_at, skills,
+         experience_min, experience_max, experience_text, salary_text, apply_url, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         ON CONFLICT(source_url) DO UPDATE SET title=excluded.title, company=excluded.company,
         location=excluded.location, work_mode=excluded.work_mode, description=excluded.description,
-        published_at=excluded.published_at, skills=excluded.skills`)
+        published_at=excluded.published_at, skills=excluded.skills, experience_min=excluded.experience_min,
+        experience_max=excluded.experience_max, experience_text=excluded.experience_text,
+        salary_text=excluded.salary_text, apply_url=excluded.apply_url`)
         .bind(job.title, job.company, job.location, job.work_mode, job.description, job.source_name,
-          job.source_url, job.published_at, JSON.stringify(job.skills)));
+          job.source_url, job.published_at, JSON.stringify(job.skills),
+          job.experience_min, job.experience_max, job.experience_text, job.salary_text, job.apply_url));
       statements.push(db.prepare(`INSERT INTO job_matches (job_id, score, matched_skills, missing_skills, recommendation, evaluated_at)
         SELECT id, ?, ?, ?, ?, datetime('now') FROM jobs WHERE source_url = ? AND true
         ON CONFLICT(job_id) DO UPDATE SET score=excluded.score, matched_skills=excluded.matched_skills,
@@ -110,6 +121,26 @@ async function importJobs(db, preferences, rawJobs) {
     await db.batch(statements);
   }
   return saved;
+}
+
+// Scores depend on the preferences, so recompute every stored job when they change.
+async function rescoreAll(db, preferences) {
+  const CHUNK = 25;
+  let lastId = 0;
+  for (;;) {
+    const { results } = await db.prepare(`SELECT id, title, location, work_mode, description, skills, experience_min, experience_max
+      FROM jobs WHERE id > ? ORDER BY id LIMIT ${CHUNK}`).bind(lastId).all();
+    if (!results?.length) return;
+    await db.batch(results.map(row => {
+      const match = calculateMatch({ ...row, skills: JSON.parse(row.skills || "[]") }, preferences);
+      return db.prepare(`INSERT INTO job_matches (job_id, score, matched_skills, missing_skills, recommendation, evaluated_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(job_id) DO UPDATE SET score=excluded.score, matched_skills=excluded.matched_skills,
+        missing_skills=excluded.missing_skills, recommendation=excluded.recommendation, evaluated_at=datetime('now')`)
+        .bind(row.id, match.score, JSON.stringify(match.matched_skills), JSON.stringify(match.missing_skills), match.recommendation);
+    }));
+    lastId = results[results.length - 1].id;
+  }
 }
 
 const getRun = (db, id) => db.prepare("SELECT * FROM discovery_runs WHERE id = ?").bind(id).first();
@@ -173,13 +204,37 @@ async function advanceRun(env, runId) {
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const parseJob = row => ({
   id: row.id, title: row.title, company: row.company, location: row.location, work_mode: row.work_mode,
-  source_name: row.source_name, source_url: row.source_url, published_at: row.published_at, created_at: row.created_at,
+  source_name: row.source_name, source_url: row.source_url, apply_url: row.apply_url || row.source_url,
+  published_at: row.published_at, created_at: row.created_at,
+  experience_text: row.experience_text || null, salary_text: row.salary_text || null, application_status: row.application_status || null,
   skills: JSON.parse(row.skills || "[]"),
   ...(row.description !== undefined ? { description: row.description } : { snippet: row.snippet }),
   match: row.score === null || row.score === undefined ? null : { score: row.score, matched_skills: JSON.parse(row.matched_skills || "[]"),
     missing_skills: JSON.parse(row.missing_skills || "[]"), recommendation: row.recommendation }
 });
-const JOB_FIELDS = "j.id, j.title, j.company, j.location, j.work_mode, j.source_name, j.source_url, j.published_at, j.skills, j.created_at, m.score, m.matched_skills, m.missing_skills, m.recommendation";
+const JOB_FIELDS = "j.id, j.title, j.company, j.location, j.work_mode, j.source_name, j.source_url, j.apply_url, j.experience_text, j.salary_text, j.published_at, j.skills, j.created_at, m.score, m.matched_skills, m.missing_skills, m.recommendation, a.status AS application_status";
+const JOB_JOINS = "FROM jobs j LEFT JOIN job_matches m ON m.job_id = j.id LEFT JOIN applications a ON a.job_id = j.id";
+
+// SQL conditions that keep only jobs fitting the saved preferences: preferred locations, work modes and experience.
+function preferenceClauses(preferences) {
+  const clauses = [], bindings = [];
+  const { terms } = resolveLocations(preferences.locations);
+  if (terms.length) {
+    const remoteOk = (preferences.work_modes || []).includes("remote");
+    clauses.push("(" + terms.map(() => "LOWER(j.location) LIKE ? ESCAPE '\\'").join(" OR ") +
+      (remoteOk ? " OR (j.work_mode = 'remote' AND LOWER(j.location) LIKE '%india%')" : "") + ")");
+    for (const term of terms) bindings.push("%" + term.replace(/[\\%_]/g, "\\$&") + "%");
+  }
+  const modes = [...new Set((preferences.work_modes || []).map(m => m === "office" ? "onsite" : m).filter(m => ["remote", "hybrid", "onsite"].includes(m)))];
+  if (modes.length && modes.length < 3) {
+    const list = modes.flatMap(m => m === "onsite" ? ["onsite", "office"] : [m]);
+    clauses.push(`(j.work_mode IS NULL OR j.work_mode IN (${list.map(() => "?").join(",")}))`);
+    bindings.push(...list);
+  }
+  const years = Number(preferences.experience_years || 0);
+  if (years > 0) { clauses.push("(j.experience_min IS NULL OR (j.experience_min <= ? AND COALESCE(j.experience_max, 99) >= ?))"); bindings.push(years, years); }
+  return { clauses, bindings };
+}
 
 async function listJobs(db, params) {
   const limit = Math.min(100, Math.max(1, Math.floor(Number(params.get("limit"))) || 50));
@@ -193,8 +248,12 @@ async function listJobs(db, params) {
   }
   const source = (params.get("source") || "").trim();
   if (source) { clauses.push("j.source_name = ?"); bindings.push(source); }
+  const status = (params.get("status") || "").trim();
+  if (["shortlisted", "applied", "skipped"].includes(status)) { clauses.push("a.status = ?"); bindings.push(status); }
+  const matchPrefs = params.get("prefs") === "1";
+  if (matchPrefs) { const pref = preferenceClauses(await getPreferences(db)); clauses.push(...pref.clauses); bindings.push(...pref.bindings); }
   const where = clauses.join(" AND ");
-  const from = "FROM jobs j LEFT JOIN job_matches m ON m.job_id = j.id";
+  const from = JOB_JOINS;
   const [rows, total, stats, sources] = await db.batch([
     db.prepare(`SELECT ${JOB_FIELDS}, substr(j.description, 1, 320) AS snippet ${from} WHERE ${where}
       ORDER BY COALESCE(m.score, 0) DESC, j.published_at DESC, j.id DESC LIMIT ${limit} OFFSET ${offset}`).bind(...bindings),
@@ -205,11 +264,12 @@ async function listJobs(db, params) {
   const jobs = (rows.results || []).map(parseJob);
   const count = total.results?.[0]?.total ?? 0;
   return { jobs, total: count, limit, offset, has_more: offset + jobs.length < count,
+    matching_preferences: matchPrefs,
     stats: { all: stats.results?.[0]?.total ?? 0, recommended: stats.results?.[0]?.recommended ?? 0, sources: sources.results || [] } };
 }
 
 async function getJob(db, id) {
-  const row = await db.prepare(`SELECT ${JOB_FIELDS}, j.description FROM jobs j LEFT JOIN job_matches m ON m.job_id = j.id WHERE j.id = ?`).bind(id).first();
+  const row = await db.prepare(`SELECT ${JOB_FIELDS}, j.description ${JOB_JOINS} WHERE j.id = ?`).bind(id).first();
   return row ? parseJob(row) : null;
 }
 
@@ -219,7 +279,7 @@ function portalOptions(env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     try {
       if (url.pathname.startsWith("/api/")) {
@@ -241,7 +301,31 @@ export default {
           const clean = Object.fromEntries(Object.entries(data).filter(([key]) => allowed.includes(key)));
           if (clean.min_match_score !== undefined && (Number(clean.min_match_score) < 0 || Number(clean.min_match_score) > 100)) return json({ error: "min_match_score must be 0-100" }, 400);
           if (clean.schedule && !["daily","manual"].includes(clean.schedule)) return json({ error: "schedule must be daily or manual" }, 400);
-          return json(await savePreferences(db, clean));
+          const saved = await savePreferences(db, clean);
+          ctx.waitUntil(rescoreAll(db, saved).catch(error => console.error("rescore failed:", error.message)));
+          return json(saved);
+        }
+        if (url.pathname === "/api/applications" && request.method === "GET") {
+          const result = await db.prepare(`SELECT j.id, j.title, j.company, j.location, j.source_name, j.source_url, j.apply_url, j.experience_text,
+            j.salary_text, a.status, a.updated_at, m.score FROM applications a JOIN jobs j ON j.id = a.job_id
+            LEFT JOIN job_matches m ON m.job_id = j.id ORDER BY a.updated_at DESC, j.id DESC LIMIT 200`).all();
+          return json((result.results || []).map(r => ({ ...r, apply_url: r.apply_url || r.source_url })));
+        }
+        if (url.pathname === "/api/applications" && request.method === "PUT") {
+          if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
+          const body = await request.json().catch(() => ({}));
+          const ids = [...new Set((Array.isArray(body.job_ids) ? body.job_ids : []).map(Number).filter(Number.isInteger))].slice(0, 100);
+          if (!ids.length) return json({ error: "Select at least one job." }, 400);
+          if (!["shortlisted", "applied", "skipped"].includes(body.status)) return json({ error: "status must be shortlisted, applied or skipped" }, 400);
+          await db.batch(ids.map(id => db.prepare(`INSERT INTO applications (job_id, status) SELECT id, ? FROM jobs WHERE id = ? AND true
+            ON CONFLICT(job_id) DO UPDATE SET status = excluded.status, updated_at = datetime('now')`).bind(body.status, id)));
+          return json({ updated: ids.length, status: body.status });
+        }
+        const appMatch = url.pathname.match(/^\/api\/applications\/(\d+)$/);
+        if (appMatch && request.method === "DELETE") {
+          if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
+          await db.prepare("DELETE FROM applications WHERE job_id = ?").bind(Number(appMatch[1])).run();
+          return json({ removed: Number(appMatch[1]) });
         }
         if (url.pathname === "/api/discover" && request.method === "POST") {
           if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
@@ -273,10 +357,11 @@ export default {
         return json({ error: "Not found" }, 404);
       }
       return env.ASSETS.fetch(request);
-    } catch (error) { return json({ error: error.message || "Internal error" }, 500); }
+    } catch (error) { console.error(request.method, url.pathname, error.stack || error.message); return json({ error: error.message || "Internal error" }, 500); }
   },
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
+      console.log("scheduled discovery started", new Date().toISOString());
       const preferences = await getPreferences(requireDb(env));
       if (preferences.schedule !== "daily") return;
       const selected = portalOptions(env).filter(p => p.configured).map(p => p.id);

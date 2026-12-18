@@ -1,3 +1,4 @@
+import { resolveLocations } from "./locations.js";
 const normalize = (value = "") => String(value).toLowerCase().replace(/[^a-z0-9+#.]+/g, " ").trim();
 const tokens = (value = "") => new Set(normalize(value).split(/\s+/).filter(Boolean));
 
@@ -20,7 +21,7 @@ export function calculateMatch(job, preferences) {
     years < min ? Math.max(0, 1 - (min - years) / Math.max(min, 1)) :
     Math.max(0, 1 - (years - max) / Math.max(years, 1));
 
-  const locations = (preferences.locations || []).map(normalize);
+  const locations = resolveLocations(preferences.locations).terms.map(normalize);
   const jobLocation = normalize(job.location || "");
   const remote = /remote|work from home|wfh/i.test(jobLocation + " " + (job.work_mode || ""));
   const locationScore = !locations.length || locations.some(x => jobLocation.includes(x)) ||
