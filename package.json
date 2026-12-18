@@ -9,7 +9,7 @@
     "db:create": "wrangler d1 create aijobfinder-db",
     "db:migrate:local": "wrangler d1 migrations apply aijobfinder-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply aijobfinder-db --remote",
-    "check": "node --check src/index.js && node --check src/matcher.js && node --check src/sources/rss.js && node --check public/app.js"
+    "check": "node --check src/index.js && node --check src/sources/naukri.js && node --check src/matcher.js && node --check src/sources/rss.js && node --check public/app.js"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

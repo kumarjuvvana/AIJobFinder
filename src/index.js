@@ -1,10 +1,9 @@
 import { calculateMatch } from "./matcher.js";
 import { fetchFeed } from "./sources/rss.js";
+import { startNaukriRun, getNaukriRun, getNaukriItems, TERMINAL_STATUSES } from "./sources/naukri.js";
 
-const DEFAULT_FEEDS = [
-  "https://www.arbeitnow.com/api/job-board-api",
-  "https://jobicy.com/api/jobs?count=100"
-];
+// No built-in feeds: Arbeitnow/Jobicy are European/worldwide-remote boards. Add Indian feeds via DISCOVERY_FEEDS if needed.
+const DEFAULT_FEEDS = [];
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
 });
@@ -79,121 +78,146 @@ function normalizeJob(item) {
     skills: [...new Set([...(Array.isArray(item.skills) ? item.skills : []), ...extractSkills((item.title || "") + " " + description)])]
   };
 }
-async function fetchNaukriJobs(env, preferences) {
-  if (!env.APIFY_API_TOKEN) throw new Error("Naukri integration is not configured. Add APIFY_API_TOKEN as a GitHub Actions secret and redeploy.");
-  const keywords = [...new Set([...(preferences.job_titles || []), ...(preferences.skills || [])].map(x => String(x).trim()).filter(Boolean))].slice(0, 8);
-  if (!keywords.length) throw new Error("Add at least one job title or keyword in Search preferences.");
-  const payload = {
-    keywords,
-    locations: (preferences.locations || []).slice(0, 5),
-    experienceYears: Math.max(0, Math.min(30, Math.round(Number(preferences.experience_years || 0)))),
-    postedWithin: "7d",
-    jobType: "fulltime",
-    workMode: "any",
-    sortBy: "date",
-    maxJobs: 40,
-    onlyNewJobs: false,
-    includeDescriptions: true
-  };
-  const response = await fetch("https://api.apify.com/v2/acts/data-for-agents~naukri-jobs-scraper/run-sync-get-dataset-items?clean=true&format=json", {
-    method: "POST",
-    headers: { "authorization": "Bearer " + env.APIFY_API_TOKEN, "content-type": "application/json", "accept": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(110000)
-  });
-  if (!response.ok) {
-    const detail = (await response.text()).slice(0, 500);
-    throw new Error("Apify Naukri provider returned HTTP " + response.status + (detail ? ": " + detail : ""));
+
+const MAX_IMPORT_PER_CALL = 300;
+const STALE_RUN_MS = 20 * 60 * 1000;
+const ACTIVE = ["running", "importing"];
+
+async function importJobs(db, preferences, rawJobs) {
+  const unique = [...new Map(rawJobs.map(normalizeJob).filter(Boolean).map(job => [job.source_url, job])).values()].slice(0, MAX_IMPORT_PER_CALL);
+  const CHUNK_SIZE = 40;
+  let saved = 0;
+  // One D1 batch per chunk: upsert the job, then score it by looking its id up from source_url.
+  for (let offset = 0; offset < unique.length; offset += CHUNK_SIZE) {
+    const statements = [];
+    for (const job of unique.slice(offset, offset + CHUNK_SIZE)) {
+      const match = calculateMatch(job, preferences);
+      statements.push(db.prepare(`INSERT INTO jobs
+        (title, company, location, work_mode, description, source_name, source_url, published_at, skills, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(source_url) DO UPDATE SET title=excluded.title, company=excluded.company,
+        location=excluded.location, work_mode=excluded.work_mode, description=excluded.description,
+        published_at=excluded.published_at, skills=excluded.skills`)
+        .bind(job.title, job.company, job.location, job.work_mode, job.description, job.source_name,
+          job.source_url, job.published_at, JSON.stringify(job.skills)));
+      statements.push(db.prepare(`INSERT INTO job_matches (job_id, score, matched_skills, missing_skills, recommendation, evaluated_at)
+        SELECT id, ?, ?, ?, ?, datetime('now') FROM jobs WHERE source_url = ? AND true
+        ON CONFLICT(job_id) DO UPDATE SET score=excluded.score, matched_skills=excluded.matched_skills,
+        missing_skills=excluded.missing_skills, recommendation=excluded.recommendation, evaluated_at=datetime('now')`)
+        .bind(match.score, JSON.stringify(match.matched_skills), JSON.stringify(match.missing_skills), match.recommendation, job.source_url));
+      saved += 1;
+    }
+    await db.batch(statements);
   }
-  const data = await response.json();
-  if (!Array.isArray(data)) throw new Error("Apify Naukri provider returned an unexpected response.");
-  const errors = data.filter(item => item.status === "error").map(item => item.error || item.error_code || "Search returned an error");
-  return { jobs: data.filter(item => item.status !== "error" && (item.title || item.job_title) && (item.job_url || item.url || item.apply_url))
-    .map(item => ({ ...item, title: item.title || item.job_title, url: item.job_url || item.url || item.apply_url,
-      source: "Naukri", location: item.location || (item.locations || []).join(", "),
-      work_mode: item.work_mode || (item.is_remote ? "remote" : null), published_at: item.posted_at || item.posted_date || null })),
-    errors };
+  return saved;
 }
-async function discover(env, selectedSources) {
+
+const getRun = (db, id) => db.prepare("SELECT * FROM discovery_runs WHERE id = ?").bind(id).first();
+
+async function startDiscovery(env, selected) {
   const db = requireDb(env), started = new Date().toISOString();
-  const catalog = getFeedSources(env);
-  const selected = Array.isArray(selectedSources) ? selectedSources : catalog.map(source => source.id);
-  const feeds = catalog.filter(source => selected.includes(source.id));
   const preferences = await getPreferences(db);
+  const feeds = getFeedSources(env).filter(source => selected.includes(source.id));
+  const wantsNaukri = selected.includes("naukri");
+  const inserted = await db.prepare(`INSERT INTO discovery_runs (started_at, source_count, status, selected_sources) VALUES (?, ?, 'running', ?)`)
+    .bind(started, feeds.length + (wantsNaukri ? 1 : 0), JSON.stringify(selected)).run();
+  const runId = inserted.meta.last_row_id;
   const raw = [], errors = [];
   const results = await Promise.all(feeds.map(async source => {
     try {
-      const parsed = new URL(source.url);
-      if (parsed.protocol !== "https:") throw new Error("Only HTTPS feeds are allowed");
+      if (new URL(source.url).protocol !== "https:") throw new Error("Only HTTPS feeds are allowed");
       return { feed: source.url, jobs: await fetchFeed(source.url) };
     } catch (error) { return { feed: source.url, error: error.message }; }
   }));
-  for (const result of results) {
-    if (result.error) errors.push({ feed: result.feed, error: result.error });
-    else raw.push(...result.jobs);
+  for (const result of results) { if (result.error) errors.push({ feed: result.feed, error: result.error }); else raw.push(...result.jobs); }
+  const saved = raw.length ? await importJobs(db, preferences, raw) : 0;
+  let providerRunId = null, datasetId = null;
+  if (wantsNaukri) {
+    try { const run = await startNaukriRun(env, preferences); providerRunId = run.runId; datasetId = run.datasetId; }
+    catch (error) { errors.push({ feed: "Naukri", error: error.message }); }
   }
-  if (selected.includes("naukri")) {
-    try {
-      const result = await fetchNaukriJobs(env, preferences);
-      raw.push(...result.jobs);
-      if (result.errors.length) errors.push({ feed: "Naukri", error: result.errors.join("; ") });
-    } catch (error) { errors.push({ feed: "Naukri", error: error.message }); }
-  }
-
-  // Bound the work per invocation so public feeds cannot exhaust the Worker request budget.
-  const unique = [...new Map(raw.map(normalizeJob).filter(Boolean).map(job => [job.source_url, job])).values()].slice(0, 80);
-  const CHUNK_SIZE = 35;
-  let savedCount = 0;
-
-  // Batch D1 writes and ID lookups instead of issuing three D1 calls per listing.
-  for (let offset = 0; offset < unique.length; offset += CHUNK_SIZE) {
-    const chunk = unique.slice(offset, offset + CHUNK_SIZE);
-    const upserts = chunk.map(job => db.prepare(`INSERT INTO jobs
-      (title, company, location, work_mode, description, source_name, source_url, published_at, skills, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-      ON CONFLICT(source_url) DO UPDATE SET title=excluded.title, company=excluded.company,
-      location=excluded.location, work_mode=excluded.work_mode, description=excluded.description,
-      published_at=excluded.published_at, skills=excluded.skills`)
-      .bind(job.title, job.company, job.location, job.work_mode, job.description, job.source_name,
-        job.source_url, job.published_at, JSON.stringify(job.skills)));
-    await db.batch(upserts);
-
-    const placeholders = chunk.map(() => "?").join(",");
-    const urls = chunk.map(job => job.source_url);
-    const found = await db.prepare(`SELECT id, source_url FROM jobs WHERE source_url IN (${placeholders})`).bind(...urls).all();
-    const idByUrl = new Map((found.results || []).map(row => [row.source_url, row.id]));
-    const matchStatements = [];
-    for (const job of chunk) {
-      const id = idByUrl.get(job.source_url);
-      if (!id) continue;
-      const match = calculateMatch(job, preferences);
-      matchStatements.push(db.prepare(`INSERT INTO job_matches
-        (job_id, score, matched_skills, missing_skills, recommendation, evaluated_at)
-        VALUES (?, ?, ?, ?, ?, datetime('now'))
-        ON CONFLICT(job_id) DO UPDATE SET score=excluded.score,
-        matched_skills=excluded.matched_skills, missing_skills=excluded.missing_skills,
-        recommendation=excluded.recommendation, evaluated_at=datetime('now')`)
-        .bind(id, match.score, JSON.stringify(match.matched_skills),
-          JSON.stringify(match.missing_skills), match.recommendation));
-    }
-    if (matchStatements.length) await db.batch(matchStatements);
-    savedCount += matchStatements.length;
-  }
-
-  const finished = new Date().toISOString();
-  await db.prepare(`INSERT INTO discovery_runs (started_at, finished_at, source_count, fetched_count, saved_count, error_summary)
-    VALUES (?, ?, ?, ?, ?, ?)`).bind(started, finished, feeds.length, raw.length, savedCount, JSON.stringify(errors)).run();
-  return { started_at: started, finished_at: finished, source_count: feeds.length + (selected.includes("naukri") ? 1 : 0),
-    fetched_count: raw.length, processed_count: unique.length, saved_count: savedCount, matches: savedCount, errors };
+  const status = providerRunId ? "running" : (errors.length && !saved ? "failed" : "completed");
+  await db.prepare(`UPDATE discovery_runs SET fetched_count=?, saved_count=?, error_summary=?, status=?, provider_run_id=?, provider_dataset_id=?, finished_at=? WHERE id=?`)
+    .bind(raw.length, saved, JSON.stringify(errors), status, providerRunId, datasetId, status === "running" ? null : new Date().toISOString(), runId).run();
+  return getRun(db, runId);
 }
-async function listJobs(db, minScore) {
-  const result = await db.prepare(`SELECT j.*, m.score, m.matched_skills, m.missing_skills, m.recommendation
-    FROM jobs j LEFT JOIN job_matches m ON m.job_id = j.id
-    WHERE COALESCE(m.score, 0) >= ? ORDER BY COALESCE(m.score, 0) DESC, j.published_at DESC LIMIT 150`).bind(minScore).all();
-  return (result.results || []).map(row => ({ ...row, skills: JSON.parse(row.skills || "[]"),
-    match: row.score === null ? null : { score: row.score, matched_skills: JSON.parse(row.matched_skills || "[]"),
-      missing_skills: JSON.parse(row.missing_skills || "[]"), recommendation: row.recommendation } }));
+
+// Checks the portal provider once; imports the results when it has finished. Safe to call repeatedly.
+async function advanceRun(env, runId) {
+  const db = requireDb(env);
+  const run = await getRun(db, runId);
+  if (!run || run.status !== "running") return run;
+  const errors = JSON.parse(run.error_summary || "[]");
+  const stale = Date.now() - Date.parse(run.started_at) > STALE_RUN_MS;
+  let info = { status: "RUNNING", datasetId: run.provider_dataset_id };
+  if (run.provider_run_id && !stale) {
+    try { info = await getNaukriRun(env, run.provider_run_id); } catch { return run; } // transient error: poll again later
+    if (!TERMINAL_STATUSES.includes(info.status)) return run;
+  }
+  const claim = await db.prepare("UPDATE discovery_runs SET status='importing' WHERE id = ? AND status = 'running'").bind(runId).run();
+  if (!claim.meta.changes) return getRun(db, runId);
+  let fetched = run.fetched_count, saved = run.saved_count;
+  try {
+    if (stale) throw new Error("Naukri provider did not finish within 20 minutes.");
+    if (info.status !== "SUCCEEDED") throw new Error("Naukri provider run ended with status " + info.status + ".");
+    const result = await getNaukriItems(env, info.datasetId || run.provider_dataset_id);
+    if (result.errors.length) errors.push({ feed: "Naukri", error: [...new Set(result.errors)].join("; ") });
+    fetched += result.jobs.length;
+    saved += await importJobs(db, await getPreferences(db), result.jobs);
+  } catch (error) { errors.push({ feed: "Naukri", error: error.message }); }
+  await db.prepare(`UPDATE discovery_runs SET status=?, fetched_count=?, saved_count=?, error_summary=?, finished_at=? WHERE id=?`)
+    .bind(saved ? "completed" : "failed", fetched, saved, JSON.stringify(errors), new Date().toISOString(), runId).run();
+  return getRun(db, runId);
 }
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const parseJob = row => ({
+  id: row.id, title: row.title, company: row.company, location: row.location, work_mode: row.work_mode,
+  source_name: row.source_name, source_url: row.source_url, published_at: row.published_at, created_at: row.created_at,
+  skills: JSON.parse(row.skills || "[]"),
+  ...(row.description !== undefined ? { description: row.description } : { snippet: row.snippet }),
+  match: row.score === null || row.score === undefined ? null : { score: row.score, matched_skills: JSON.parse(row.matched_skills || "[]"),
+    missing_skills: JSON.parse(row.missing_skills || "[]"), recommendation: row.recommendation }
+});
+const JOB_FIELDS = "j.id, j.title, j.company, j.location, j.work_mode, j.source_name, j.source_url, j.published_at, j.skills, j.created_at, m.score, m.matched_skills, m.missing_skills, m.recommendation";
+
+async function listJobs(db, params) {
+  const limit = Math.min(100, Math.max(1, Math.floor(Number(params.get("limit"))) || 50));
+  const offset = Math.max(0, Math.floor(Number(params.get("offset"))) || 0);
+  const clauses = ["COALESCE(m.score, 0) >= ?"], bindings = [Number(params.get("minScore")) || 0];
+  const q = (params.get("q") || "").trim().slice(0, 100);
+  if (q) {
+    const like = "%" + q.replace(/[\\%_]/g, "\\$&") + "%";
+    clauses.push("(" + ["j.title", "j.company", "j.location", "j.skills", "j.description"].map(col => `${col} LIKE ? ESCAPE '\\'`).join(" OR ") + ")");
+    bindings.push(like, like, like, like, like);
+  }
+  const source = (params.get("source") || "").trim();
+  if (source) { clauses.push("j.source_name = ?"); bindings.push(source); }
+  const where = clauses.join(" AND ");
+  const from = "FROM jobs j LEFT JOIN job_matches m ON m.job_id = j.id";
+  const [rows, total, stats, sources] = await db.batch([
+    db.prepare(`SELECT ${JOB_FIELDS}, substr(j.description, 1, 320) AS snippet ${from} WHERE ${where}
+      ORDER BY COALESCE(m.score, 0) DESC, j.published_at DESC, j.id DESC LIMIT ${limit} OFFSET ${offset}`).bind(...bindings),
+    db.prepare(`SELECT count(*) AS total ${from} WHERE ${where}`).bind(...bindings),
+    db.prepare(`SELECT count(*) AS total, COALESCE(SUM(m.recommendation = 'recommended'), 0) AS recommended ${from}`),
+    db.prepare("SELECT source_name AS name, count(*) AS count FROM jobs GROUP BY source_name ORDER BY count DESC")
+  ]);
+  const jobs = (rows.results || []).map(parseJob);
+  const count = total.results?.[0]?.total ?? 0;
+  return { jobs, total: count, limit, offset, has_more: offset + jobs.length < count,
+    stats: { all: stats.results?.[0]?.total ?? 0, recommended: stats.results?.[0]?.recommended ?? 0, sources: sources.results || [] } };
+}
+
+async function getJob(db, id) {
+  const row = await db.prepare(`SELECT ${JOB_FIELDS}, j.description FROM jobs j LEFT JOIN job_matches m ON m.job_id = j.id WHERE j.id = ?`).bind(id).first();
+  return row ? parseJob(row) : null;
+}
+
+function portalOptions(env) {
+  return [{ id: "naukri", name: "Naukri", mode: "Apify API", fetch_supported: true, configured: Boolean(env.APIFY_API_TOKEN) },
+    ...getFeedSources(env).map(source => ({ id: source.id, name: source.name, mode: "Public feed", fetch_supported: true, configured: true }))];
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -202,12 +226,12 @@ export default {
         const db = requireDb(env);
         if (url.pathname === "/api/health") return json({ ok: true, service: "AIJobFinder", database: "Cloudflare D1" });
         if (url.pathname === "/api/status") {
-          const feeds = getFeeds(env).map(feed => { const u = new URL(feed); return { name: u.hostname, host: u.hostname, url: feed }; });
           return json({ app: "AI Job Finder", hosting: { provider: "Cloudflare Workers", connected: true },
             database: { provider: "Cloudflare D1", binding: "DB", connected: Boolean(env.DB) },
             dashboard: { provider: "Cloudflare Worker Static Assets", binding: "ASSETS", connected: Boolean(env.ASSETS) },
-            job_sources: getFeedSources(env), source_count: getFeedSources(env).length, source_mode: (env.DISCOVERY_FEEDS || "").trim() ? "Configured feeds" : "Built-in public feeds",
-            portal_options: [{ id: "naukri", name: "Naukri", mode: "Apify API", fetch_supported: true, configured: Boolean(env.APIFY_API_TOKEN) }] });
+            job_sources: getFeedSources(env), source_count: getFeedSources(env).length,
+            source_mode: (env.DISCOVERY_FEEDS || "").trim() ? "Configured feeds" : "None configured",
+            portal_options: portalOptions(env) });
         }
         if (url.pathname === "/api/preferences" && request.method === "GET") return json(await getPreferences(db));
         if (url.pathname === "/api/preferences" && request.method === "PUT") {
@@ -222,17 +246,29 @@ export default {
         if (url.pathname === "/api/discover" && request.method === "POST") {
           if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
           const body = await request.json().catch(() => ({}));
-          const catalog = getFeedSources(env);
-          const selected = Array.isArray(body.selectedSources) ? body.selectedSources : catalog.map(source => source.id);
-          const valid = selected.filter(id => catalog.some(source => source.id === id) || id === "naukri");
-          if (!valid.length) return json({ error: "Select at least one supported job portal." }, 400);
-          if (valid.includes("naukri") && !env.APIFY_API_TOKEN) return json({ error: "Naukri integration is not configured. Add APIFY_API_TOKEN as a GitHub Actions secret and redeploy." }, 503);
-          return json(await discover(env, valid));
+          const valid = portalOptions(env).map(p => p.id);
+          const selected = (Array.isArray(body.selectedSources) ? body.selectedSources : valid).filter(id => valid.includes(id));
+          if (!selected.length) return json({ error: "Select at least one supported job portal." }, 400);
+          if (selected.includes("naukri") && !env.APIFY_API_TOKEN) return json({ error: "Naukri integration is not configured. Add APIFY_API_TOKEN as a GitHub Actions secret and redeploy." }, 503);
+          const active = await db.prepare("SELECT id FROM discovery_runs WHERE status IN ('running','importing') AND started_at > ? ORDER BY id DESC LIMIT 1")
+            .bind(new Date(Date.now() - STALE_RUN_MS).toISOString()).first();
+          if (active) return json({ error: "A discovery run is already in progress.", run: await advanceRun(env, active.id) }, 409);
+          return json(await startDiscovery(env, selected), 202);
         }
-        if (url.pathname === "/api/jobs" && request.method === "GET") return json(await listJobs(db, Number(url.searchParams.get("minScore") || 0)));
+        if (url.pathname === "/api/jobs" && request.method === "GET") return json(await listJobs(db, url.searchParams));
+        const jobMatch = url.pathname.match(/^\/api\/jobs\/(\d+)$/);
+        if (jobMatch && request.method === "GET") {
+          const job = await getJob(db, Number(jobMatch[1]));
+          return job ? json(job) : json({ error: "Job not found" }, 404);
+        }
         if (url.pathname === "/api/runs" && request.method === "GET") {
           const result = await db.prepare("SELECT * FROM discovery_runs ORDER BY started_at DESC LIMIT 10").all();
           return json(result.results || []);
+        }
+        const runMatch = url.pathname.match(/^\/api\/runs\/(\d+)$/);
+        if (runMatch && request.method === "GET") {
+          const run = await advanceRun(env, Number(runMatch[1]));
+          return run ? json(run) : json({ error: "Run not found" }, 404);
         }
         return json({ error: "Not found" }, 404);
       }
@@ -242,7 +278,10 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       const preferences = await getPreferences(requireDb(env));
-      if (preferences.schedule === "daily") await discover(env);
+      if (preferences.schedule !== "daily") return;
+      const selected = portalOptions(env).filter(p => p.configured).map(p => p.id);
+      let run = await startDiscovery(env, selected);
+      for (let i = 0; i < 60 && ACTIVE.includes(run?.status); i += 1) { await sleep(10000); run = await advanceRun(env, run.id); }
     })());
   }
 };

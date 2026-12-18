@@ -18,5 +18,5 @@ migrations_dir = "migrations"
 crons = ["30 0 * * *"]
 
 [vars]
-# Default public job sources; can be overridden with a comma-separated DISCOVERY_FEEDS value.
-DISCOVERY_FEEDS = "https://www.arbeitnow.com/api/job-board-api,https://jobicy.com/api/jobs?count=100"
+# Optional extra HTTPS RSS/Atom/JSON feeds (comma-separated). Empty = Indian portals only (Naukri via Apify).
+DISCOVERY_FEEDS = ""
