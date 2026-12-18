@@ -3,6 +3,7 @@ let jobs = [];
 let total = 0;
 let portals = [];
 const selected = new Set();
+let allMatching = false; // true = everything matching the current filter (all pages) is selected
 const PAGE_SIZE = 50;
 const PREFS_ONLY_KEY = "aijobfinder-prefs-only";
 const PORTAL_PREF_KEY = "aijobfinder-selected-portals";
@@ -115,7 +116,7 @@ function jobCard(j) {
   const badges = [j.work_mode, j.experience_text, j.salary_text && j.salary_text !== "Not disclosed" ? j.salary_text : null]
     .filter(Boolean).map(b => `<span class="badge">${escapeHtml(b)}</span>`).join("");
   const status = j.application_status ? `<span class="badge ${escapeHtml(j.application_status)}">${escapeHtml(j.application_status)}</span>` : "";
-  return `<article class="job"><div><label class="job-select"><input type="checkbox" data-select="${j.id}" ${selected.has(j.id) ? "checked" : ""}> Select</label>
+  return `<article class="job"><div><label class="job-select"><input type="checkbox" data-select="${j.id}" ${allMatching || selected.has(j.id) ? "checked" : ""}> Select</label>
     <h3><button class="link" data-job="${j.id}">${escapeHtml(j.title)}</button></h3>
     <p>${escapeHtml(j.company || "Company not specified")} · ${escapeHtml(j.location || "Location not specified")}</p>
     <p>${status}${badges}</p>
@@ -131,9 +132,19 @@ function renderJobs() {
   updateSelection();
 }
 function updateSelection() {
-  const n = selected.size;
+  const n = allMatching ? total : selected.size;
   $("shortlistSelected").textContent = `Add selected to shortlist (${n})`;
-  $("shortlistSelected").disabled = !n;
+  $("shortlistSelected").disabled = !n || allMatching;
+  $("deleteSelected").textContent = `Delete selected (${n})`;
+  $("deleteSelected").disabled = !n;
+  const banner = $("selectBanner");
+  if (allMatching) {
+    banner.innerHTML = `All ${total} jobs matching this filter are selected (jobs on your shortlist are kept). <button type="button" id="clearAll">Clear selection</button>`;
+    banner.hidden = false;
+  } else if (jobs.length && jobs.length < total && jobs.every(j => selected.has(j.id))) {
+    banner.innerHTML = `${jobs.length} jobs selected. <button type="button" id="pickAll">Select all ${total} matching this filter</button>`;
+    banner.hidden = false;
+  } else banner.hidden = true;
 }
 function jobQuery(offset) {
   const p = new URLSearchParams({ limit: PAGE_SIZE, offset, minScore: $("filter").value || 0 });
@@ -147,6 +158,7 @@ async function loadJobs(append = false) {
   const token = ++loadToken;
   const data = await api(jobQuery(append ? jobs.length : 0));
   if (token !== loadToken) return; // a newer filter change superseded this request
+  if (!append) allMatching = false; // a new filter or reload: the old "select all" no longer describes this list
   jobs = append ? jobs.concat(data.jobs) : data.jobs;
   total = data.total;
   $("jobCount").textContent = data.stats.all;
@@ -211,8 +223,31 @@ $("sourceFilter").onchange = reload;
 $("keywordFilter").oninput = () => { clearTimeout(debounce); debounce = setTimeout(reload, 300); };
 $("loadMore").onclick = async () => { $("loadMore").disabled = true; try { await loadJobs(true); } catch (e) { alert(e.message); } finally { $("loadMore").disabled = false; } };
 $("jobs").onclick = e => { const b = e.target.closest("[data-job]"); if (b) showJob(b.dataset.job).catch(err => alert(err.message)); };
-$("jobs").onchange = e => { const c = e.target.closest("[data-select]"); if (!c) return; const id = Number(c.dataset.select); c.checked ? selected.add(id) : selected.delete(id); updateSelection(); };
-$("selectAll").onclick = () => { const all = jobs.length && jobs.every(j => selected.has(j.id)); jobs.forEach(j => all ? selected.delete(j.id) : selected.add(j.id)); renderJobs(); };
+$("jobs").onchange = e => { const c = e.target.closest("[data-select]"); if (!c) return; if (allMatching) { allMatching = false; selected.clear(); jobs.forEach(j => selected.add(j.id)); } const id = Number(c.dataset.select); c.checked ? selected.add(id) : selected.delete(id); updateSelection(); };
+$("selectBanner").onclick = e => {
+  if (e.target.id === "pickAll") { allMatching = true; renderJobs(); }
+  else if (e.target.id === "clearAll") { allMatching = false; selected.clear(); renderJobs(); }
+};
+$("deleteSelected").onclick = async () => {
+  const n = allMatching ? total : selected.size;
+  if (!n) return;
+  const ok = confirm(`Delete ${n} job${n > 1 ? "s" : ""}? They will not come back in future searches.` + (allMatching ? "\nJobs on your shortlist are kept." : ""));
+  if (!ok) return;
+  try {
+    const key = await askKey();
+    let body;
+    if (allMatching) {
+      const filter = Object.fromEntries(new URLSearchParams(jobQuery(0).split("?")[1]));
+      delete filter.limit; delete filter.offset;
+      body = { filter };
+    } else body = { job_ids: [...selected] };
+    const result = await api("/api/jobs/delete", { method: "POST", headers: { "x-api-key": key }, body: JSON.stringify(body) });
+    selected.clear(); allMatching = false;
+    await Promise.all([loadJobs(), loadShortlist()]);
+    $("runProgress").textContent = `Deleted ${result.deleted} job${result.deleted === 1 ? "" : "s"}.`;
+  } catch (e) { if (e.message !== "Cancelled") alert(e.message); }
+};
+$("selectAll").onclick = () => { allMatching = false; const all = jobs.length && jobs.every(j => selected.has(j.id)); jobs.forEach(j => all ? selected.delete(j.id) : selected.add(j.id)); renderJobs(); };
 $("shortlistSelected").onclick = async () => {
   try { await setStatus([...selected], "shortlisted"); selected.clear(); await Promise.all([loadJobs(), loadShortlist()]); }
   catch (e) { if (e.message !== "Cancelled") alert(e.message); }

@@ -11,3 +11,4 @@
 .badge{display:inline-block;padding:3px 8px;border-radius:20px;background:var(--soft);color:var(--text);font-size:11px;margin:0 4px 4px 0}.badge.applied{background:#16a36b;color:#fff}.badge.shortlisted{background:var(--accent);color:#fff}
 .shortlist{display:grid;gap:10px}.shortlist-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between;border:1px solid var(--border);border-radius:10px;padding:12px}.shortlist-row small{display:block;color:var(--muted)}.shortlist-row .row-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.shortlist-row a{color:var(--accent);font-weight:650;text-decoration:none}
 .dialog-actions{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 4px}
+button.danger{background:#dc5555;color:#fff}button.danger:disabled{background:var(--soft);color:var(--muted)}#selectBanner{margin:8px 0 0}#selectBanner button{padding:2px 6px;background:none;color:var(--accent);text-decoration:underline}

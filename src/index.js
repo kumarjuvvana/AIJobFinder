@@ -91,7 +91,14 @@ const STALE_RUN_MS = 20 * 60 * 1000;
 const ACTIVE = ["running", "importing"];
 
 async function importJobs(db, preferences, rawJobs) {
-  const unique = [...new Map(rawJobs.map(normalizeJob).filter(Boolean).map(job => [job.source_url, job])).values()].slice(0, MAX_IMPORT_PER_CALL);
+  const candidates = [...new Map(rawJobs.map(normalizeJob).filter(Boolean).map(job => [job.source_url, job])).values()].slice(0, MAX_IMPORT_PER_CALL);
+  const dismissed = new Set();
+  for (let i = 0; i < candidates.length; i += 80) {
+    const urls = candidates.slice(i, i + 80).map(job => job.source_url);
+    const { results } = await db.prepare(`SELECT source_url FROM dismissed_jobs WHERE source_url IN (${urls.map(() => "?").join(",")})`).bind(...urls).all();
+    for (const row of results || []) dismissed.add(row.source_url);
+  }
+  const unique = candidates.filter(job => !dismissed.has(job.source_url));
   const CHUNK_SIZE = 40;
   let saved = 0;
   // One D1 batch per chunk: upsert the job, then score it by looking its id up from source_url.
@@ -236,9 +243,8 @@ function preferenceClauses(preferences) {
   return { clauses, bindings };
 }
 
-async function listJobs(db, params) {
-  const limit = Math.min(100, Math.max(1, Math.floor(Number(params.get("limit"))) || 50));
-  const offset = Math.max(0, Math.floor(Number(params.get("offset"))) || 0);
+// WHERE clause shared by listing and bulk delete, so "everything matching this filter" means the same in both.
+async function jobFilter(db, params) {
   const clauses = ["COALESCE(m.score, 0) >= ?"], bindings = [Number(params.get("minScore")) || 0];
   const q = (params.get("q") || "").trim().slice(0, 100);
   if (q) {
@@ -252,7 +258,41 @@ async function listJobs(db, params) {
   if (["shortlisted", "applied", "skipped"].includes(status)) { clauses.push("a.status = ?"); bindings.push(status); }
   const matchPrefs = params.get("prefs") === "1";
   if (matchPrefs) { const pref = preferenceClauses(await getPreferences(db)); clauses.push(...pref.clauses); bindings.push(...pref.bindings); }
-  const where = clauses.join(" AND ");
+  return { where: clauses.join(" AND "), bindings, matchPrefs };
+}
+
+// Deletes jobs and remembers their links so discovery does not bring them back. Selecting by filter keeps tracked
+// (shortlisted/applied) jobs; jobs picked one by one are deleted as asked.
+async function deleteJobs(db, body) {
+  const CHUNK = 80;
+  let deleted = 0;
+  if (Array.isArray(body.job_ids)) {
+    const ids = [...new Set(body.job_ids.map(Number).filter(Number.isInteger))].slice(0, 1000);
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const part = ids.slice(i, i + CHUNK), marks = part.map(() => "?").join(",");
+      const out = await db.batch([
+        db.prepare(`SELECT count(*) AS n FROM jobs WHERE id IN (${marks})`).bind(...part),
+        db.prepare(`INSERT OR IGNORE INTO dismissed_jobs (source_url) SELECT source_url FROM jobs WHERE id IN (${marks})`).bind(...part),
+        db.prepare(`DELETE FROM jobs WHERE id IN (${marks})`).bind(...part)
+      ]);
+      deleted += out[0].results?.[0]?.n || 0;
+    }
+    return deleted;
+  }
+  const { where, bindings } = await jobFilter(db, new URLSearchParams(body.filter || {}));
+  const pick = `FROM jobs j LEFT JOIN job_matches m ON m.job_id = j.id LEFT JOIN applications a ON a.job_id = j.id WHERE ${where} AND a.job_id IS NULL`;
+  const out = await db.batch([
+    db.prepare(`SELECT count(*) AS n ${pick}`).bind(...bindings),
+    db.prepare(`INSERT OR IGNORE INTO dismissed_jobs (source_url) SELECT j.source_url ${pick}`).bind(...bindings),
+    db.prepare(`DELETE FROM jobs WHERE id IN (SELECT j.id ${pick})`).bind(...bindings)
+  ]);
+  return out[0].results?.[0]?.n || 0;
+}
+
+async function listJobs(db, params) {
+  const limit = Math.min(100, Math.max(1, Math.floor(Number(params.get("limit"))) || 50));
+  const offset = Math.max(0, Math.floor(Number(params.get("offset"))) || 0);
+  const { where, bindings, matchPrefs } = await jobFilter(db, params);
   const from = JOB_JOINS;
   const [rows, total, stats, sources] = await db.batch([
     db.prepare(`SELECT ${JOB_FIELDS}, substr(j.description, 1, 320) AS snippet ${from} WHERE ${where}
@@ -340,6 +380,12 @@ export default {
           return json(await startDiscovery(env, selected), 202);
         }
         if (url.pathname === "/api/jobs" && request.method === "GET") return json(await listJobs(db, url.searchParams));
+        if (url.pathname === "/api/jobs/delete" && request.method === "POST") {
+          if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
+          const body = await request.json().catch(() => ({}));
+          if (!Array.isArray(body.job_ids) && (typeof body.filter !== "object" || body.filter === null)) return json({ error: "Select jobs to delete." }, 400);
+          return json({ deleted: await deleteJobs(db, body) });
+        }
         const jobMatch = url.pathname.match(/^\/api\/jobs\/(\d+)$/);
         if (jobMatch && request.method === "GET") {
           const job = await getJob(db, Number(jobMatch[1]));
