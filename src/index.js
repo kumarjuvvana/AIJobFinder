@@ -226,7 +226,7 @@ export default {
         const db = requireDb(env);
         if (url.pathname === "/api/health") return json({ ok: true, service: "AIJobFinder", database: "Cloudflare D1" });
         if (url.pathname === "/api/status") {
-          return json({ app: "AI Job Finder", hosting: { provider: "Cloudflare Workers", connected: true },
+          return json({ app: "AI Job Finders", hosting: { provider: "Cloudflare Workers", connected: true },
             database: { provider: "Cloudflare D1", binding: "DB", connected: Boolean(env.DB) },
             dashboard: { provider: "Cloudflare Worker Static Assets", binding: "ASSETS", connected: Boolean(env.ASSETS) },
             job_sources: getFeedSources(env), source_count: getFeedSources(env).length,
